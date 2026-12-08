@@ -78,9 +78,14 @@ export function createTelegramRouter(): Router {
     }
   });
 
-  // POST /api/telegram/test - Test bot connectivity
+  // POST /api/telegram/test - Test bot connectivity (Admin only)
   router.post('/test', async (req: Request, res: Response) => {
     try {
+      const adminToken = getAdminToken(req) || req.body?.adminToken;
+      if (!adminToken || !adminAuthService.verifyToken(adminToken)) {
+        res.status(401).json({ success: false, message: 'Unauthorized. Valid Admin session required.' });
+        return;
+      }
       const { chatId } = req.body || {};
       const result = await telegramBotService.testConnection(chatId);
       res.json(result);
@@ -89,9 +94,14 @@ export function createTelegramRouter(): Router {
     }
   });
 
-  // POST /api/telegram/broadcast-signal - Manually broadcast a signal
+  // POST /api/telegram/broadcast-signal - Manually broadcast a signal (Admin only)
   router.post('/broadcast-signal', async (req: Request, res: Response) => {
     try {
+      const adminToken = getAdminToken(req) || req.body?.adminToken;
+      if (!adminToken || !adminAuthService.verifyToken(adminToken)) {
+        res.status(401).json({ success: false, error: 'Unauthorized. Valid Admin session required.' });
+        return;
+      }
       const { asset, timeframe, type, confidence, price, expirySeconds, strategy, confirmations } = req.body || {};
 
       if (!asset || !type || !confidence) {

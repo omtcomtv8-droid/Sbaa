@@ -438,7 +438,7 @@
         "exitPrice": { "type": "number", "description": "Exit price" },
         "profit": { "type": "number", "description": "Realized profit/loss" },
         "payout": { "type": "number", "description": "Payout percentage" },
-        "result": { "type": "string", "description": "WIN, LOSS, DRAW, or PENDING" },
+        "result": { "type": "string", "description": "WIN, LOSS, DRAW, CANCELLED, FAILED, REFUND, or PENDING" },
         "durationSec": { "type": "number", "description": "Duration in seconds" },
         "reasons": { "type": "array", "description": "Signal reason strings" },
         "confluenceScore": { "type": "number", "description": "Confluence score" },
@@ -458,12 +458,43 @@
         "deviceToken": { "type": ["string", "null"], "description": "Associated device token" },
         "deviceId": { "type": ["string", "null"], "description": "Associated device record ID" },
         "codeId": { "type": "string", "description": "Associated activation code ID" },
+        "code": { "type": ["string", "null"], "description": "Canonical activation code string (masked for master)" },
         "expiresAt": { "type": "string", "description": "Session expiration ISO timestamp" },
         "status": { "type": "string", "description": "ACTIVE, EXPIRED, or REVOKED" },
         "createdAt": { "type": "string", "description": "Creation ISO timestamp" },
         "lastSeenAt": { "type": "string", "description": "Last seen ISO timestamp" }
       },
       "required": ["id", "sessionToken", "userId", "codeId", "expiresAt", "status", "createdAt", "lastSeenAt"]
+    },
+    "UserSsdConnection": {
+      "title": "UserSsdConnection",
+      "description": "Per-user isolated SSD connection metadata (zero plaintext secrets)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Connection document ID matching owner UID" },
+        "user_id": { "type": "string", "description": "Owner Firebase Auth UID" },
+        "provider": { "type": "string", "description": "SSD provider identifier (pocket_option)" },
+        "account_reference": { "type": "string", "description": "Masked account UID or token reference" },
+        "connection_status": { "type": "string", "description": "CONNECTED, CONNECTING, DISCONNECTED, FAILED, or EXPIRED" },
+        "account_type": { "type": "string", "description": "REAL or DEMO account mode" },
+        "endpoint": { "type": "string", "description": "Broker WebSocket endpoint" },
+        "session_token_masked": { "type": "string", "description": "Masked non-sensitive token preview" },
+        "demo_balance": { "type": ["number", "null"], "description": "Verified account balance or null" },
+        "last_error": { "type": ["string", "null"], "description": "Last connection error message if any" },
+        "created_at": { "type": "string", "description": "ISO creation timestamp" },
+        "updated_at": { "type": "string", "description": "ISO update timestamp" },
+        "last_verified_at": { "type": ["string", "null"], "description": "ISO timestamp of last verification" }
+      },
+      "required": [
+        "id",
+        "user_id",
+        "provider",
+        "account_reference",
+        "connection_status",
+        "account_type",
+        "created_at",
+        "updated_at"
+      ]
     }
   },
   "firestore": {
@@ -506,6 +537,10 @@
     "/userTrades/{tradeId}": {
       "schema": "UserTrade",
       "description": "User trade history records scoped by userId"
+    },
+    "/user_ssd_connections/{connectionId}": {
+      "schema": "UserSsdConnection",
+      "description": "Per-user independent SSD connection metadata strictly owned by user_id"
     }
   }
 }

@@ -1,4 +1,5 @@
 import { Candle, StrategyResult, StrategyCondition } from '../types';
+import { calculateEMA } from '../indicators';
 
 export class PivotPointStrategy {
   public static evaluate(candles: Candle[], config = { enabled: true, weight: 1.0 }): StrategyResult {
@@ -42,6 +43,9 @@ export class PivotPointStrategy {
 
     const lastCandle = candles[candles.length - 1];
     const prevCandle = candles[candles.length - 2];
+    const closes = candles.map((c) => c.close);
+    const ema9 = calculateEMA(closes, 9);
+    const ema21 = calculateEMA(closes, 21);
 
     // Group completed candles prior to current UTC day if multi-day data exists; otherwise use prior completed rolling session block
     const currentDayKey = Math.floor(lastCandle.time / 86400);
@@ -62,21 +66,57 @@ export class PivotPointStrategy {
     const sessionHigh = Math.max(...sessionCandles.map((c) => c.high));
     const sessionLow = Math.min(...sessionCandles.map((c) => c.low));
     const sessionClose = sessionCandles[sessionCandles.length - 1].close;
+    const sessionRange = sessionHigh - sessionLow;
 
     const pivot = (sessionHigh + sessionLow + sessionClose) / 3;
     const r1 = 2 * pivot - sessionLow;
     const s1 = 2 * pivot - sessionHigh;
 
-    const isCrossAbovePivot = prevCandle.close <= pivot && lastCandle.close > pivot && lastCandle.close < r1;
-    const isS1Bounce = (lastCandle.low <= s1 || prevCandle.low <= s1) && lastCandle.close > s1;
-    const isBullCandle = lastCandle.close > lastCandle.open && lastCandle.close > prevCandle.close;
+    const range0 = lastCandle.high - lastCandle.low;
+    const body0 = Math.abs(lastCandle.close - lastCandle.open);
+    const bodyRatio = range0 > 0 ? body0 / range0 : 0;
 
-    const isCrossBelowPivot = prevCandle.close >= pivot && lastCandle.close < pivot && lastCandle.close > s1;
-    const isR1Reject = (lastCandle.high >= r1 || prevCandle.high >= r1) && lastCandle.close < r1;
-    const isBearCandle = lastCandle.close < lastCandle.open && lastCandle.close < prevCandle.close;
+    const trendGapThreshold = lastCandle.close * 0.0005;
+    const isStrongDowntrend = ema9 !== null && ema21 !== null && ema9 < ema21 - trendGapThreshold;
+    const isStrongUptrend = ema9 !== null && ema21 !== null && ema9 > ema21 + trendGapThreshold;
+    const isBullTrend = ema9 !== null && ema21 !== null ? ema9 > ema21 : true;
+    const isBearTrend = ema9 !== null && ema21 !== null ? ema9 < ema21 : true;
 
-    const bullTrigger = (isCrossAbovePivot || isS1Bounce) && isBullCandle;
-    const bearTrigger = (isCrossBelowPivot || isR1Reject) && isBearCandle;
+    const isCrossAbovePivot =
+      prevCandle.close <= pivot &&
+      lastCandle.close > pivot &&
+      lastCandle.close < r1 &&
+      isBullTrend &&
+      lastCandle.close > prevCandle.high &&
+      bodyRatio >= 0.45;
+
+    const isS1Bounce =
+      (lastCandle.low <= s1 || prevCandle.low <= s1) &&
+      lastCandle.close > s1 &&
+      lastCandle.low >= s1 - sessionRange * 0.25 &&
+      !isStrongDowntrend;
+
+    const isBullCandle = lastCandle.close > lastCandle.open && lastCandle.close > prevCandle.close && bodyRatio >= 0.45;
+
+    const isCrossBelowPivot =
+      prevCandle.close >= pivot &&
+      lastCandle.close < pivot &&
+      lastCandle.close > s1 &&
+      isBearTrend &&
+      lastCandle.close < prevCandle.low &&
+      bodyRatio >= 0.45;
+
+    const isR1Reject =
+      (lastCandle.high >= r1 || prevCandle.high >= r1) &&
+      lastCandle.close < r1 &&
+      lastCandle.high <= r1 + sessionRange * 0.25 &&
+      !isStrongUptrend;
+
+    const isBearCandle = lastCandle.close < lastCandle.open && lastCandle.close < prevCandle.close && bodyRatio >= 0.45;
+
+    const hasMeaningfulPivotRange = sessionRange >= lastCandle.close * 0.0005;
+    const bullTrigger = hasMeaningfulPivotRange && (isCrossAbovePivot || isS1Bounce) && isBullCandle;
+    const bearTrigger = hasMeaningfulPivotRange && (isCrossBelowPivot || isR1Reject) && isBearCandle;
 
     const bullishConditions: StrategyCondition[] = [
       {

@@ -36,7 +36,7 @@ class BollingerBandsStrategy(BaseStrategy):
         super().__init__(name="Bollinger Bands", version="2.0.0", config=config)
         self.period = self.config.get("period", 20)
         self.multiplier = self.config.get("multiplier", 2.0)
-        self.squeeze_threshold = self.config.get("squeeze_threshold", 0.0012)
+        self.squeeze_threshold = self.config.get("squeeze_threshold", 0.0006)
 
     def min_candles_required(self) -> int:
         return self.period + 10
@@ -79,9 +79,10 @@ class BollingerBandsStrategy(BaseStrategy):
         # مؤشر %B: موقع السعر النسبي داخل الباند
         percent_b = (curr_close - lower) / (upper - lower) if (upper - lower) > 0 else 0.5
 
-        # التحقق من الاتجاه العام عبر ميل الخط الأوسط
+        # التحقق من الاتجاه العام عبر ميل الخط الأوسط منسوباً للسعر
         prev_middle = calc_sma(closes[:-1], self.period)
         trend_slope = middle - prev_middle
+        norm_slope = (trend_slope / curr_close) if curr_close > 0 else 0.0
 
         indicators = {
             "middle": round(middle, 5),
@@ -98,20 +99,24 @@ class BollingerBandsStrategy(BaseStrategy):
         if bandwidth < self.squeeze_threshold:
             rejections.append(f"حالة انكماش ضيقة (Bollinger Squeeze={bandwidth:.5f}): مخاطرة عالية، انتظار كسر مؤكد")
 
-        # 2. فحص ارتداد صاعد من الحد السفلي (Lower Band Bounce)
-        # السعر لامس أو تجاوز الحد السفلي وبدأت شمعة صاعدة خضراء، والاتجاه ليس هبوطاً حاداً
+        # 2. فحص ارتداد صاعد من الحد السفلي (Lower Band Bounce) مع استعادة الإغلاق داخل النطاق
         is_lower_bounce = (
             (curr_candle.low <= lower or prev_candle.low <= lower) and
             curr_candle.close > curr_candle.open and
-            trend_slope >= -0.0001
+            curr_candle.close > lower and
+            curr_candle.close > prev_candle.close and
+            percent_b <= 0.35 and
+            (norm_slope >= -0.00035 or curr_candle.close > prev_candle.high)
         )
 
-        # 3. فحص ارتداد هابط من الحد العلوي (Upper Band Rejection)
-        # السعر لامس أو تجاوز الحد العلوي وبدأت شمعة هابطة حمراء، والاتجاه ليس صعوداً حاداً
+        # 3. فحص ارتداد هابط من الحد العلوي (Upper Band Rejection) مع استعادة الإغلاق داخل النطاق
         is_upper_rejection = (
             (curr_candle.high >= upper or prev_candle.high >= upper) and
             curr_candle.close < curr_candle.open and
-            trend_slope <= 0.0001
+            curr_candle.close < upper and
+            curr_candle.close < prev_candle.close and
+            percent_b >= 0.65 and
+            (norm_slope <= 0.00035 or curr_candle.close < prev_candle.low)
         )
 
         if is_lower_bounce and not rejections:

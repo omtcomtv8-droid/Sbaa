@@ -29,12 +29,16 @@ export function sanitizeActivationCodeInput(input: string): string {
     }
   }
 
-  const sabaaMatch = target
-    .toUpperCase()
-    .match(/SABAA[\s-]*([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})/);
-  if (sabaaMatch) {
-    return `SABAA-${sabaaMatch[1]}-${sabaaMatch[2]}-${sabaaMatch[3]}`;
+  const extractSabaa = (text: string) =>
+    text.toUpperCase().match(/S[\s-]*A[\s-]*B[\s-]*A[\s-]*A((?:[\s-]*[A-Z0-9]){12})/);
+
+  const sabaaMatch = extractSabaa(target) || (target !== ascii ? extractSabaa(ascii) : null);
+  if (sabaaMatch && sabaaMatch[1]) {
+    const suffix = sabaaMatch[1].replace(/[^A-Z0-9]/g, '');
+    if (suffix.length === 12) {
+      return `SABAA-${suffix.slice(0, 4)}-${suffix.slice(4, 8)}-${suffix.slice(8, 12)}`;
+    }
   }
 
-  return target.toUpperCase();
+  return target.toUpperCase().replace(/\s+/g, '');
 }

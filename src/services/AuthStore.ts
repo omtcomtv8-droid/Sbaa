@@ -3,7 +3,7 @@ import {
   signInWithGoogle as fbSignInWithGoogle,
   logOut as fbLogOut,
   getCurrentIdToken,
-  syncUserProfileToFirestore,
+  onFirebaseIdTokenChanged,
 } from '../lib/firebase';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
 import { safeStorage } from '../lib/safeStorage';
@@ -71,6 +71,7 @@ class AuthStore {
   private static instance: AuthStore;
   private listeners = new Set<Listener>();
   private syncInFlight: Promise<void> | null = null;
+  private activateInFlight: Promise<{ success: boolean; error?: string }> | null = null;
   private verifyInFlight: Promise<boolean> | null = null;
   private lastVerifyCompletedAt = 0;
   private kickOutInFlight: Promise<void> | null = null;
@@ -136,7 +137,9 @@ class AuthStore {
       const tokenToUse = explicitSessionToken ?? this.state.sessionToken;
       const devTokenToUse = explicitDeviceToken ?? this.state.deviceToken;
       if (tokenToUse) {
+        const authHeaders = authHeadersStore.getAuthHeaders();
         const headers: Record<string, string> = {
+          ...authHeaders,
           'x-session-token': tokenToUse,
         };
         if (devTokenToUse) headers['x-device-token'] = devTokenToUse;
@@ -258,10 +261,18 @@ class AuthStore {
 
   private initFirebaseListener() {
     try {
+      onFirebaseIdTokenChanged((token) => {
+        authHeadersStore.setAuthTokens({ firebaseIdToken: token });
+      });
+
       onAuthStateChanged(auth, (fbUser) => {
         if (fbUser) {
+          void fbUser.getIdToken().then((tok) => {
+            authHeadersStore.setAuthTokens({ firebaseIdToken: tok || null });
+          }).catch(() => {});
           void this.syncWithBackendForGoogleUser(fbUser);
         } else {
+          authHeadersStore.clear();
           this.clearExpirationTimer();
           const notice = this.pendingAuthNotice;
           this.setState({
@@ -328,7 +339,29 @@ class AuthStore {
       };
 
       try {
+        try {
+          const savedUserRaw = safeStorage.getLocalItem('sabaa_user');
+          const savedUser = savedUserRaw ? JSON.parse(savedUserRaw) : null;
+          if (savedUser?.uid && savedUser.uid !== fbUser.uid) {
+            pocketOptionSessionStore.disconnect();
+            accountStore.resetConnection('DISCONNECTED');
+            tradeHistoryStorage.setActiveUser(null);
+            safeStorage.removeLocalItem('sabaa_session_token');
+            safeStorage.removeLocalItem('sabaa_device_token');
+            safeStorage.removeLocalItem('sabaa_user');
+            safeStorage.removeLocalItem('sabaa_activation');
+            this.state = {
+              ...this.state,
+              sessionToken: null,
+              deviceToken: null,
+              user: null,
+              activation: null,
+            };
+          }
+        } catch {}
+
         const idToken = await fbUser.getIdToken();
+        authHeadersStore.setAuthTokens({ firebaseIdToken: idToken });
         const result = await safeFetchJson<any>('/api/auth/google-session', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -395,16 +428,6 @@ class AuthStore {
             isInitializingAuth: false,
             errorMessage: null,
           });
-
-          void syncUserProfileToFirestore(fbUser.uid, {
-            email: serverUser.email,
-            displayName: serverUser.displayName,
-            role: (serverUser.role as 'trader' | 'admin' | 'guest') || 'trader',
-            status: 'ACTIVE',
-            activeActivationId: activationInfo.id,
-            activeCode: activationInfo.code?.toUpperCase() === 'SBAA0000' ? '••••••••' : activationInfo.code,
-            activeExpiresAt: activationInfo.expiresAt,
-          }).catch((err) => console.warn('[AuthStore] Firestore sync warning:', err));
         } else {
           const nextState: AuthState =
             data.state === 'EXPIRED' || data.state === 'REVOKED' || data.state === 'DEVICE_LIMIT_REACHED'
@@ -431,13 +454,6 @@ class AuthStore {
             isInitializingAuth: false,
             errorMessage: data.error || null,
           });
-
-          void syncUserProfileToFirestore(fbUser.uid, {
-            email: serverUser.email,
-            displayName: serverUser.displayName,
-            role: (serverUser.role as 'trader' | 'admin' | 'guest') || 'trader',
-            status: 'ACTIVE',
-          }).catch((err) => console.warn('[AuthStore] Firestore sync warning:', err));
         }
       } catch (err: any) {
         console.warn('[AuthStore] Google session backend sync error:', err);
@@ -486,14 +502,10 @@ class AuthStore {
       if (this.state.deviceToken) safeStorage.setLocalItem('sabaa_device_token', this.state.deviceToken);
       else safeStorage.removeLocalItem('sabaa_device_token');
 
-      if (this.state.sessionToken || this.state.deviceToken) {
-        authHeadersStore.setAuthTokens({
-          sessionToken: this.state.sessionToken,
-          deviceToken: this.state.deviceToken,
-        });
-      } else {
-        authHeadersStore.clear();
-      }
+      authHeadersStore.setAuthTokens({
+        sessionToken: this.state.sessionToken,
+        deviceToken: this.state.deviceToken,
+      });
 
       if (this.state.authState === 'ACTIVE' && this.state.user?.uid) {
         tradeHistoryStorage.setActiveUser(this.state.user.uid);
@@ -539,127 +551,141 @@ class AuthStore {
   }
 
   public async activateCode(rawCode: string): Promise<{ success: boolean; error?: string }> {
-    this.setState({ isActivating: true, errorMessage: null });
-    const trimmedCode = sanitizeActivationCodeInput(rawCode);
-    if (!trimmedCode) {
-      const error = 'يرجى إدخال رمز التفعيل.';
-      this.setState({ isActivating: false, errorMessage: error });
-      return { success: false, error };
+    if (this.activateInFlight) {
+      return await this.activateInFlight;
     }
 
-    if (this.syncInFlight) {
-      try {
-        await this.syncInFlight;
-      } catch {}
-    }
-
-    let idToken = await getCurrentIdToken(false);
-    if (!idToken && auth.currentUser) {
-      idToken = await getCurrentIdToken(true);
-    }
-    if (!idToken || !auth.currentUser) {
-      const error = 'يرجى تسجيل الدخول بحساب Google أولاً قبل إدخال كود التفعيل.';
-      this.setState({ isActivating: false, authState: 'UNAUTHENTICATED', errorMessage: error });
-      return { success: false, error };
-    }
-
-    try {
-      const sendActivateRequest = async (tokenToUse: string) => {
-        return await safeFetchJson<any>('/api/auth/activate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            code: trimmedCode,
-            idToken: tokenToUse,
-            deviceFingerprint: getOrCreateDeviceFingerprint(),
-          }),
-          retryOnRateLimit: true,
-          maxRetries: 3,
-          baseDelayMs: 750,
-        });
-      };
-
-      let result = await sendActivateRequest(idToken);
-      if (result.status === 401 && result.data?.errorCode === 'GOOGLE_AUTH_REQUIRED') {
-        const refreshed = await getCurrentIdToken(true);
-        if (refreshed) {
-          result = await sendActivateRequest(refreshed);
-        }
-      }
-
-      const data = result.data;
-      if (!result.ok || !data?.success || !data?.sessionToken) {
-        const error =
-          data?.error ||
-          result.errorMessage ||
-          'رمز التفعيل غير صالح أو منتهي الصلاحية.';
-        const nextState: AuthState =
-          data?.errorCode === 'CODE_ALREADY_USED'
-            ? (this.state.authState === 'UNAUTHENTICATED' ? 'NEEDS_ACTIVATION' : this.state.authState)
-            : data?.errorCode === 'CODE_EXPIRED'
-            ? 'EXPIRED'
-            : data?.errorCode === 'DEVICE_LIMIT_REACHED'
-            ? 'DEVICE_LIMIT_REACHED'
-            : data?.errorCode === 'CODE_REVOKED' || data?.errorCode === 'CODE_DISABLED' || data?.errorCode === 'USER_DISABLED'
-            ? 'REVOKED'
-            : this.state.authState === 'UNAUTHENTICATED'
-            ? 'NEEDS_ACTIVATION'
-            : this.state.authState;
-
-        this.setState({ isActivating: false, authState: nextState, errorMessage: error });
+    const execute = async (): Promise<{ success: boolean; error?: string }> => {
+      this.setState({ isActivating: true, errorMessage: null });
+      const trimmedCode = sanitizeActivationCodeInput(rawCode);
+      if (!trimmedCode) {
+        const error = 'يرجى إدخال رمز التفعيل.';
+        this.setState({ isActivating: false, errorMessage: error });
         return { success: false, error };
       }
 
-      const fbUser = auth.currentUser;
-      const user: UserInfo = {
-        uid: data.user?.uid || fbUser.uid,
-        email: data.user?.email || fbUser.email || '',
-        displayName: data.user?.displayName || fbUser.displayName || fbUser.email?.split('@')[0] || 'Trader',
-        photoURL: data.user?.photoURL || fbUser.photoURL || undefined,
-        role: data.role || data.user?.role || 'trader',
-      };
+      if (this.syncInFlight) {
+        try {
+          await this.syncInFlight;
+        } catch {}
+      }
 
-      const activationInfo: ActivationInfo = {
-        id: data.codeId,
-        code: data.code || trimmedCode.toUpperCase(),
-        status: 'ACTIVE',
-        durationHours: data.durationHours ?? 0,
-        durationLabel: data.durationLabel || 'License Active',
-        expiresAt: data.expiresAt || null,
-        maxDevices: data.maxDevices ?? 1,
-        activeDevicesCount: data.activeDevicesCount ?? 1,
-      };
+      let idToken = await getCurrentIdToken(false);
+      if (!idToken && auth.currentUser) {
+        idToken = await getCurrentIdToken(true);
+      }
+      if (!idToken || !auth.currentUser) {
+        const error = 'يرجى تسجيل الدخول بحساب Google أولاً قبل إدخال كود التفعيل.';
+        this.setState({ isActivating: false, authState: 'UNAUTHENTICATED', errorMessage: error });
+        return { success: false, error };
+      }
 
-      // Ensure newly activated user starts with an empty SSD/UID box and no inherited server broker session
-      await this.clearBrokerSession(data.sessionToken, data.deviceToken || this.state.deviceToken);
+      authHeadersStore.setAuthTokens({ firebaseIdToken: idToken });
 
-      this.setState({
-        isActivating: false,
-        authState: 'ACTIVE',
-        sessionToken: data.sessionToken,
-        deviceToken: data.deviceToken || this.state.deviceToken,
-        firebaseUser: fbUser,
-        user,
-        activation: activationInfo,
-        errorMessage: null,
-      });
+      try {
+        const sendActivateRequest = async (tokenToUse: string) => {
+          return await safeFetchJson<any>('/api/auth/activate', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-firebase-id-token': tokenToUse,
+            },
+            body: JSON.stringify({
+              code: trimmedCode,
+              idToken: tokenToUse,
+              deviceFingerprint: getOrCreateDeviceFingerprint(),
+            }),
+            retryOnRateLimit: true,
+            maxRetries: 3,
+            baseDelayMs: 750,
+          });
+        };
 
-      void syncUserProfileToFirestore(fbUser.uid, {
-        email: user.email,
-        displayName: user.displayName,
-        role: (user.role as 'trader' | 'admin' | 'guest') || 'trader',
-        status: 'ACTIVE',
-        activeActivationId: activationInfo.id,
-        activeCode: activationInfo.code?.toUpperCase() === 'SBAA0000' ? '••••••••' : activationInfo.code,
-        activeExpiresAt: activationInfo.expiresAt,
-      }).catch((err) => console.warn('[AuthStore] Firestore sync warning:', err));
+        let result = await sendActivateRequest(idToken);
+        if (
+          result.status === 401 &&
+          (result.data?.errorCode === 'AUTH_ERROR' || result.data?.errorCode === 'GOOGLE_AUTH_REQUIRED')
+        ) {
+          const refreshed = await getCurrentIdToken(true);
+          if (refreshed) {
+            authHeadersStore.setAuthTokens({ firebaseIdToken: refreshed });
+            result = await sendActivateRequest(refreshed);
+          }
+        }
 
-      return { success: true };
-    } catch (err: any) {
-      const error = err?.message || 'تعذر التحقق من رمز التفعيل عبر الخادم.';
-      this.setState({ isActivating: false, errorMessage: error });
-      return { success: false, error };
-    }
+        const data = result.data;
+        if (!result.ok || !data?.success || !data?.sessionToken) {
+          const error =
+            data?.error ||
+            result.errorMessage ||
+            'رمز التفعيل غير صالح أو تعذر التحقق منه.';
+          const nextState: AuthState =
+            data?.errorCode === 'AUTH_ERROR'
+              ? 'UNAUTHENTICATED'
+              : data?.errorCode === 'CODE_ALREADY_USED' || data?.errorCode === 'CODE_NOT_FOUND'
+              ? (this.state.authState === 'UNAUTHENTICATED' ? 'NEEDS_ACTIVATION' : this.state.authState)
+              : data?.errorCode === 'CODE_EXPIRED'
+              ? 'EXPIRED'
+              : data?.errorCode === 'DEVICE_LIMIT_REACHED'
+              ? 'DEVICE_LIMIT_REACHED'
+              : data?.errorCode === 'CODE_REVOKED' || data?.errorCode === 'CODE_DISABLED' || data?.errorCode === 'USER_DISABLED'
+              ? 'REVOKED'
+              : this.state.authState === 'UNAUTHENTICATED'
+              ? 'NEEDS_ACTIVATION'
+              : this.state.authState;
+
+          this.setState({ isActivating: false, authState: nextState, errorMessage: error });
+          return { success: false, error };
+        }
+
+        const fbUser = auth.currentUser;
+        const user: UserInfo = {
+          uid: data.user?.uid || fbUser.uid,
+          email: data.user?.email || fbUser.email || '',
+          displayName: data.user?.displayName || fbUser.displayName || fbUser.email?.split('@')[0] || 'Trader',
+          photoURL: data.user?.photoURL || fbUser.photoURL || undefined,
+          role: data.role || data.user?.role || 'trader',
+        };
+
+        const activationInfo: ActivationInfo = {
+          id: data.codeId,
+          code: data.code || trimmedCode.toUpperCase(),
+          status: 'ACTIVE',
+          durationHours: data.durationHours ?? 0,
+          durationLabel: data.durationLabel || 'License Active',
+          expiresAt: data.expiresAt || null,
+          maxDevices: data.maxDevices ?? 1,
+          activeDevicesCount: data.activeDevicesCount ?? 1,
+        };
+
+        if (!data.alreadyActivated) {
+          // Only clear stale broker session when activating a brand-new subscription
+          await this.clearBrokerSession(data.sessionToken, data.deviceToken || this.state.deviceToken);
+        }
+
+        this.setState({
+          isActivating: false,
+          authState: 'ACTIVE',
+          sessionToken: data.sessionToken,
+          deviceToken: data.deviceToken || this.state.deviceToken,
+          firebaseUser: fbUser,
+          user,
+          activation: activationInfo,
+          errorMessage: null,
+        });
+
+        return { success: true };
+      } catch (err: any) {
+        const error = err?.message || 'تعذر التحقق من رمز التفعيل عبر الخادم.';
+        this.setState({ isActivating: false, errorMessage: error });
+        return { success: false, error };
+      }
+    };
+
+    this.activateInFlight = execute().finally(() => {
+      this.activateInFlight = null;
+    });
+    return await this.activateInFlight;
   }
 
   public async logOut(): Promise<void> {

@@ -152,7 +152,7 @@ export class CandlestickPatternEngine {
       isPrevBullish &&
       isCurrBearish &&
       curr.open > prev.high &&
-      curr.close < prev.open - prevBody * 0.5 &&
+      curr.close < prev.open + prevBody * 0.5 &&
       curr.close > prev.open
     ) {
       return {

@@ -163,8 +163,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({
         <span className="text-white/20">·</span>
         <span className="text-slate-400">
           {isRTL
-            ? 'تشغيل منظومة التحليل الكمي وسيولة SMC / ICT مع التنفيذ المباشر للحساب الحقيقي فقط.'
-            : 'Autonomous Quantitative Analysis & SMC / ICT Liquidity Confluence Live on Real Account.'}
+            ? 'تشغيل منظومة التحليل الكمي وسيولة SMC / ICT على جلسة SSD مستقلة لكل مستخدم برصيده الحقيقي المباشر.'
+            : 'Autonomous Quantitative Analysis & SMC / ICT Liquidity Confluence on isolated per-user SSD sessions.'}
         </span>
       </div>
 
@@ -306,7 +306,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 </span>
                 <span className="text-white/25">·</span>
                 <span className="text-emerald-400 font-semibold">
-                  {isRTL ? 'ربط مباشر مع الحساب الحقيقي 100%' : 'Direct Real Account Connectivity'}
+                  {isRTL ? 'ربط SSD معزول ومباشر لكل مستخدم' : 'Isolated Per-User Live SSD Connectivity'}
                 </span>
               </div>
 
@@ -485,7 +485,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   diagnostics?.authVerified ? 'text-emerald-400' : 'text-amber-300'
                 }`}
               >
-                {diagnostics?.authVerified ? 'LIVE BROKER VERIFIED' : 'AWAITING REAL SESSION'}
+                {diagnostics?.authVerified
+                  ? 'REAL SSD VERIFIED'
+                  : 'AWAITING USER SSD'}
               </span>
             </div>
           </div>
@@ -515,7 +517,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             <div className="flex items-center gap-2.5 text-amber-200">
               <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0" />
               <span>
-                <strong className="text-amber-300">انضباط التنفيذ الحقيقي:</strong> يدعم النظام التداول اليدوي والآلي على الحساب الحقيقي فقط بعد استيفاء شروط 15 شمعة فعلية واتصال موثق.
+                <strong className="text-amber-300">انضباط التنفيذ المعزول:</strong> يدعم النظام التداول اليدوي والآلي على حساب كل مستخدم بشكل مستقل بعد استيفاء شروط 15 شمعة فعلية واتصال SSD موثق ورصيد فعلي كافٍ.
               </span>
             </div>
             <button
@@ -626,7 +628,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           <div className="p-5 rounded-xl sabaa-panel space-y-2">
             <h3 className="text-sm font-bold text-amber-300">كيف يعمل التداول الآلي الخوارزمي؟</h3>
             <p className="text-xs text-slate-300 leading-relaxed">
-              يعتمد التداول الآلي على مصفوفة التحليل الكمي الصارمة؛ حيث لا يُسمح بأي أمر تداول إلا عند تحقق الإشارة الاتجاهية المؤهلة غير المعاد رسمها، وبعد فحص اتصال الوسيط وتوفر 15 شمعة حقيقية وتوفر الرصيد في الحساب الحقيقي.
+              يعتمد التداول الآلي على مصفوفة التحليل الكمي الصارمة؛ حيث لا يُسمح بأي أمر تداول إلا عند تحقق الإشارة الاتجاهية المؤهلة غير المعاد رسمها، وبعد فحص اتصال SSD الخاص بالمستخدم وتوفر 15 شمعة حقيقية وتوفر الرصيد الفعلي.
             </p>
           </div>
 
@@ -638,9 +640,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           </div>
 
           <div className="p-5 rounded-xl sabaa-panel space-y-2">
-            <h3 className="text-sm font-bold text-amber-300">هل البيانات المعروضة في الشارت والصفقات حقيقية؟</h3>
+            <h3 className="text-sm font-bold text-amber-300">هل لكل مستخدم حساب واتصال SSD مستقل؟</h3>
             <p className="text-xs text-slate-300 leading-relaxed">
-              نعم، المنصة تتصل ببث حي للأسعار عبر بروتوكولات WebSocket وتنفذ الأوامر حصرياً على جلسة الحساب الحقيقي الموثقة دون أي محاكاة أو بيانات وهمية.
+              نعم، كل مستخدم يربط جلسة SSD الخاصة به بشكل مشفر ومستقل تماماً، دون مشاركة أي رصيد أو بيانات أو صفقات مع أي مستخدم آخر أو مع حساب المالك.
             </p>
           </div>
         </div>
@@ -652,7 +654,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           جاهز لتجربة التداول الخوارزمي المنضبط؟
         </h2>
         <p className="text-xs sm:text-sm text-slate-400 max-w-xl mx-auto">
-          اربط جلسة حسابك الحقيقي واستكشف شاشات التحليل المباشرة ومصفوفة الاستراتيجيات الـ 26.
+          اربط جلسة SSD الخاصة بحسابك واستكشف شاشات التحليل المباشرة ومصفوفة الاستراتيجيات الـ 26.
         </p>
         <div className="flex flex-wrap items-center justify-center gap-3">
           <button

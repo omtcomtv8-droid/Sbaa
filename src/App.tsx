@@ -25,6 +25,8 @@ import { MarketScannerView } from './components/MarketScannerView';
 import { AdminPanel } from './components/AdminPanel';
 import { AutoTraderView } from './components/AutoTraderView';
 import { SbaaStrategyView } from './components/SbaaStrategyView';
+import { SbaaAuditDashboard } from './components/SbaaAuditDashboard';
+import { BookmapView } from './components/BookmapView';
 import { IndicatorsView } from './components/IndicatorsView';
 import { usePersistentSignal } from './hooks/usePersistentSignal';
 import { LoginPage } from './components/LoginPage';
@@ -34,6 +36,7 @@ import { AdminChangePasswordModal } from './components/admin/AdminChangePassword
 import { AdminDashboard } from './components/admin/AdminDashboard';
 import { KeyGenerationRoomModal } from './components/admin/KeyGenerationRoomModal';
 import { TelegramSettingsModal } from './components/TelegramSettingsModal';
+import { UserApiKeySection } from './components/UserApiKeySection';
 import { useAuth } from './hooks/useAuth';
 import { authStore } from './services/AuthStore';
 import { safeStorage } from './lib/safeStorage';
@@ -42,6 +45,7 @@ import {
   auth,
   saveUserConnectionConfig,
   getUserConnectionConfig,
+  saveUserSsdConnectionToFirestore,
   saveTradeOrderToFirestore,
 } from './lib/firebase';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
@@ -62,7 +66,11 @@ import {
   MarketTick,
   VolatilityAlertState,
   buildCandleId,
+  TurtleTradingProConfig,
+  PtjProConfig,
 } from './types';
+import { DEFAULT_TURTLE_CONFIG } from './utils/turtleProEngine';
+import { DEFAULT_PTJ_CONFIG } from './utils/ptjProEngine';
 import { candleStore } from './services/CandleStore';
 import { accountStore } from './services/AccountStore';
 import { pocketOptionConnectionService } from './services/PocketOptionConnectionService';
@@ -134,6 +142,8 @@ export default function App() {
     minNetScore: 2.0,
     allowCounterTrend: false,
     minPayout: 70,
+    turtlePro: DEFAULT_TURTLE_CONFIG,
+    ptjPro: DEFAULT_PTJ_CONFIG,
   });
 
   const authInfo = useAuth();
@@ -245,6 +255,7 @@ export default function App() {
       setConfiguredSession('');
       setConfiguredUid(null);
       if (authState !== 'ACTIVE') {
+        pocketOptionConnectionService.clearDiagnostics();
         pocketOptionSessionStore.disconnect();
         accountStore.resetConnection('DISCONNECTED');
       }
@@ -383,7 +394,7 @@ export default function App() {
         try {
           const savedConfig = await getUserConnectionConfig(user.uid);
           if (savedConfig && savedConfig.endpoint) {
-            if (savedConfig.isDemo !== undefined) setConfiguredIsDemo(savedConfig.isDemo);
+            setConfiguredIsDemo(false);
           }
           // Sync persistent trade records from Firestore (Problem 4 Requirement)
           await tradeHistoryStorage.loadFromFirestore(user.uid);
@@ -393,6 +404,7 @@ export default function App() {
       } else {
         setConfiguredSession('');
         setConfiguredUid(null);
+        pocketOptionConnectionService.clearDiagnostics();
         pocketOptionSessionStore.disconnect();
         accountStore.resetConnection('DISCONNECTED');
       }
@@ -400,10 +412,26 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // 1. Initial Status Fetch
+  // 1. Initial Status Fetch (also restores user's isolated SSD metadata from /api/ssd/connection)
   const fetchStatus = useCallback(async () => {
     try {
-      const statusRes = await authFetch('/api/status');
+      const [statusRes, ssdRes] = await Promise.all([
+        authFetch('/api/status'),
+        authFetch('/api/ssd/connection').catch(() => null),
+      ]);
+
+      if (ssdRes && ssdRes.ok && ssdRes.headers.get('content-type')?.includes('application/json')) {
+        const ssdData = await ssdRes.json().catch(() => null);
+        const numericUid = ssdData?.diagnostics?.authDiagnostic?.uid;
+        if (numericUid && /^\d+$/.test(String(numericUid)) && !configuredUid) {
+          setConfiguredUid(String(numericUid));
+        }
+        if (ssdData?.diagnostics) {
+          setDiagnostics(ssdData.diagnostics);
+          pocketOptionSessionStore.updateFromDiagnostics(ssdData.diagnostics);
+          accountStore.updateFromDiagnostics(ssdData.diagnostics);
+        }
+      }
 
       if (
         statusRes.ok &&
@@ -422,7 +450,9 @@ export default function App() {
         }
         if (data.strategySettings) {
           setStrategySettings(data.strategySettings);
-          setSelectedStrategy(data.strategySettings.strategy);
+          if (data.strategySettings.strategy) {
+            setSelectedStrategy(data.strategySettings.strategy);
+          }
         }
         if (data.activeSignal) {
           setActiveSignal(data.activeSignal);
@@ -437,7 +467,7 @@ export default function App() {
     } catch (err) {
       console.warn('Status fetch retry in progress:', err);
     }
-  }, [selectedAsset, selectedTimeframe]);
+  }, [selectedAsset, selectedTimeframe, configuredUid]);
 
   // START Real-Time Analysis Engine (Bug 108)
   const handleStartAnalysis = useCallback(async () => {
@@ -727,7 +757,8 @@ export default function App() {
         const data = JSON.parse(e.data);
         if (data && data.balance !== null && data.balance !== undefined) {
           const bal = Number(data.balance);
-          const currentMode = 'REAL';
+          const isDemoBal = false;
+          const currentMode = 'REAL' as const;
 
           pocketOptionSessionStore.setVerifiedBalance({
             generation: data.generation || pocketOptionSessionStore.getState().generation,
@@ -763,7 +794,8 @@ export default function App() {
                 },
                 account: {
                   balance: bal,
-                  isDemo: false,
+                  isDemo: isDemoBal,
+                  accountMode: currentMode,
                   currency: data.currency || 'USD',
                   uidMasked: data.accountId || null,
                   uid: null,
@@ -776,7 +808,8 @@ export default function App() {
               account: {
                 ...prev.account,
                 balance: bal,
-                isDemo: false,
+                isDemo: isDemoBal,
+                accountMode: currentMode,
                 uidMasked: data.accountId || prev.account?.uidMasked,
                 currency: data.currency || prev.account?.currency || 'USD',
               },
@@ -973,42 +1006,63 @@ export default function App() {
   const handleSaveSettings = async (
     endpoint: string,
     session: string,
-    isDemo: boolean,
+    _isDemo: boolean,
     settings: StrategySettings,
     uid?: string | number | null
   ) => {
     try {
       setIsReconnecting(true);
-      await authFetch('/api/settings', {
+      const rawUid = uid !== undefined && uid !== null ? String(uid).trim() : '';
+      const cleanUid = /^\d+$/.test(rawUid) && Number(rawUid) > 0 ? rawUid : '';
+
+      const targetIsDemo = false;
+      const res = await authFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           endpoint,
           sessionToken: session,
-          isDemo,
-          uid,
+          isDemo: targetIsDemo,
+          mode: 'REAL',
+          uid: cleanUid || undefined,
           settings,
         }),
       });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.success === false) {
+        console.warn('Settings save / SSD handshake returned error:', data?.error || res.status);
+        setIsReconnecting(false);
+        fetchStatus();
+        return;
+      }
+
+      const resolvedIsDemo = false;
       const trimmedSession = (session || '').trim();
-      const trimmedUid = uid !== undefined && uid !== null ? String(uid).trim() : '';
       setStrategySettings(settings);
       setSelectedStrategy(settings.strategy);
       setConfiguredSession(trimmedSession);
       if (trimmedSession) {
         pocketOptionSessionStore.setCachedSession(trimmedSession);
       }
-      setConfiguredIsDemo(isDemo);
-      setConfiguredUid(trimmedUid || null);
+      setConfiguredIsDemo(resolvedIsDemo);
+      if (cleanUid) {
+        setConfiguredUid(cleanUid);
+      }
 
       // Sync user connection configuration to Firestore only when user entered a session
       if (firebaseUser && trimmedSession) {
         saveUserConnectionConfig(firebaseUser.uid, {
           endpoint,
-          isDemo,
+          isDemo: resolvedIsDemo,
           status: 'connected',
-          accountUid: trimmedUid,
+          accountUid: cleanUid,
         }).catch((err) => console.warn('Could not sync connection config to Firestore:', err));
+        saveUserSsdConnectionToFirestore(firebaseUser.uid, {
+          endpoint,
+          connection_status: 'CONNECTED',
+          account_type: 'REAL',
+          account_reference: cleanUid || undefined,
+        }).catch(() => {});
       }
 
       setTimeout(() => {
@@ -1041,6 +1095,62 @@ export default function App() {
       console.error('Error updating strategy settings:', err);
     }
   };
+
+  const handleUpdateTurtleSettings = useCallback(async (partial: Partial<TurtleTradingProConfig>) => {
+    setStrategySettings((prev) => ({
+      ...prev,
+      turtlePro: {
+        ...(prev.turtlePro || DEFAULT_TURTLE_CONFIG),
+        ...partial,
+      },
+    }));
+    try {
+      const res = await authFetch('/api/turtle/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(partial),
+      });
+      if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
+        const data = await res.json();
+        if (data.settings) {
+          setStrategySettings((prev) => ({ ...prev, turtlePro: data.settings }));
+        }
+        if (data.signal) {
+          setActiveSignal(data.signal);
+        }
+      }
+    } catch (err) {
+      console.error('Error updating Turtle Pro settings:', err);
+    }
+  }, [setActiveSignal]);
+
+  const handleUpdatePtjSettings = useCallback(async (partial: Partial<PtjProConfig>) => {
+    setStrategySettings((prev) => ({
+      ...prev,
+      ptjPro: {
+        ...(prev.ptjPro || DEFAULT_PTJ_CONFIG),
+        ...partial,
+      },
+    }));
+    try {
+      const res = await authFetch('/api/ptj/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(partial),
+      });
+      if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
+        const data = await res.json();
+        if (data.settings) {
+          setStrategySettings((prev) => ({ ...prev, ptjPro: data.settings }));
+        }
+        if (data.signal) {
+          setActiveSignal(data.signal);
+        }
+      }
+    } catch (err) {
+      console.error('Error updating PTJ PRO settings:', err);
+    }
+  }, [setActiveSignal]);
 
   const handleUpdateThreshold = async (threshold: number) => {
     const updated = {
@@ -1104,6 +1214,10 @@ export default function App() {
           status: 'disconnected',
           accountUid: '',
         }).catch(() => {});
+        saveUserSsdConnectionToFirestore(firebaseUser.uid, {
+          connection_status: 'DISCONNECTED',
+          account_type: 'REAL',
+        }).catch(() => {});
       }
       fetchStatus();
     } catch (err) {
@@ -1122,17 +1236,20 @@ export default function App() {
       setIsReconnecting(true);
       const targetEndpoint =
         params.endpoint || 'wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket';
+      const targetDemo = false;
 
       const res = await pocketOptionConnectionService.connect({
         endpoint: targetEndpoint,
         sessionToken: params.sessionToken,
-        isDemo: params.isDemo,
+        isDemo: targetDemo,
         uid: params.uid,
       });
 
       if (res.ok) {
+        const resolvedMode = 'REAL' as const;
+        const resolvedIsDemo = false;
         setConfiguredSession(params.sessionToken);
-        setConfiguredIsDemo(params.isDemo);
+        setConfiguredIsDemo(resolvedIsDemo);
         if (params.uid) {
           setConfiguredUid(params.uid);
         }
@@ -1143,10 +1260,18 @@ export default function App() {
         if (firebaseUser) {
           saveUserConnectionConfig(firebaseUser.uid, {
             endpoint: targetEndpoint,
-            isDemo: params.isDemo,
+            isDemo: resolvedIsDemo,
             status: 'connected',
             accountUid: String(params.uid || ''),
           }).catch(console.warn);
+          saveUserSsdConnectionToFirestore(firebaseUser.uid, {
+            endpoint: targetEndpoint,
+            connection_status: 'CONNECTED',
+            account_type: resolvedMode,
+            account_reference: String(params.uid || ''),
+            demo_balance: typeof res.balance === 'number' ? res.balance : undefined,
+            last_verified_at: new Date().toISOString(),
+          }).catch(() => {});
         }
 
         setTimeout(() => {
@@ -1362,7 +1487,7 @@ export default function App() {
           onConnectAccount={handleConnectAccount}
           onDisconnectAccount={handleDisconnect}
           configuredSession={configuredSession}
-          configuredIsDemo={configuredIsDemo}
+          configuredIsDemo={false}
           configuredUid={configuredUid}
           isReconnecting={isReconnecting}
           onOpenAndroidInstall={() => setIsAndroidInstallOpen(true)}
@@ -1420,7 +1545,7 @@ export default function App() {
             currentEndpoint={diagnostics?.endpoint || 'wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket'}
             currentSession={configuredSession}
             currentUid={configuredUid || ''}
-            isDemo={configuredIsDemo}
+            isDemo={false}
             strategySettings={strategySettings}
             diagnostics={diagnostics}
             onDisconnect={handleDisconnect}
@@ -1537,7 +1662,7 @@ export default function App() {
                   </div>
                 </div>
                 <span className="text-[10px] font-mono px-2.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
-                  {poSession.accountMode} ACCOUNT
+                  REAL ACCOUNT
                 </span>
               </div>
             </div>
@@ -1559,8 +1684,8 @@ export default function App() {
                     </h4>
                     <p className="text-xs text-rose-200/75 mt-0.5 leading-relaxed">
                       {isRTL
-                        ? 'أعادت بوابة Pocket Option رفض جلسة الاتصال (NotAuthorized). يرجى تحديث رمز الجلسة / SSD الخاص بالحساب الحقيقي لمتابعة الرسوم البيانية والإشارات الحية.'
-                        : 'The Pocket Option gateway returned an authentication rejection (NotAuthorized). Please update your Real Account SSD / session token to continue.'}
+                        ? 'أعادت بوابة Pocket Option رفض جلسة الاتصال (NotAuthorized). يرجى تحديث رمز الجلسة / SSD الخاص بك لمتابعة الإشارات والتداول المباشر.'
+                        : 'The Pocket Option gateway returned an authentication rejection (NotAuthorized). Please update your SSD / session token to continue.'}
                     </p>
                   </div>
                 </div>
@@ -1583,7 +1708,7 @@ export default function App() {
           <main className="flex-1 max-w-7xl 2xl:max-w-[1700px] w-full mx-auto p-2.5 sm:p-4 lg:p-6 space-y-4 sm:space-y-6 pb-[calc(5.5rem+var(--sab))] md:pb-8">
 
         {/* VIEW 1: MAIN DASHBOARD */}
-        {(activeTab === 'dashboard' || activeTab === 'terminal' || activeTab === 'portfolio' || !['market', 'chart', 'indicators', 'strategies', 'signals', 'history', 'performance', 'connection', 'account', 'diagnostics', 'settings', 'scanner', 'risk', 'admin', 'autotrader', 'sbaa'].includes(activeTab)) && (
+        {(activeTab === 'dashboard' || activeTab === 'terminal' || activeTab === 'portfolio' || !['market', 'chart', 'indicators', 'strategies', 'signals', 'history', 'performance', 'connection', 'account', 'diagnostics', 'settings', 'scanner', 'risk', 'admin', 'autotrader', 'sbaa', 'sbaa_audit'].includes(activeTab)) && (
           <div className="space-y-4 sm:space-y-6">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-6">
               {/* Left Column (7-8 cols): Candlestick Chart + Signal Callout */}
@@ -1608,6 +1733,13 @@ export default function App() {
                   selectedStrategy={selectedStrategy}
                   backtestOverlayTrades={backtestOverlayActive ? backtestOverlayTrades : null}
                   onClearBacktestOverlay={() => setBacktestOverlayActive(false)}
+                  turtleData={activeSignal?.turtleData}
+                  turtleSettings={strategySettings.turtlePro || DEFAULT_TURTLE_CONFIG}
+                  onUpdateTurtleSettings={handleUpdateTurtleSettings}
+                  ptjData={activeSignal?.ptjData}
+                  ptjSettings={strategySettings.ptjPro || DEFAULT_PTJ_CONFIG}
+                  onUpdatePtjSettings={handleUpdatePtjSettings}
+                  onSelectStrategy={(s) => void handleSelectStrategy(s as StrategyName)}
                 />
 
                 <SignalPanel
@@ -1692,6 +1824,13 @@ export default function App() {
               selectedStrategy={selectedStrategy}
               backtestOverlayTrades={backtestOverlayActive ? backtestOverlayTrades : null}
               onClearBacktestOverlay={() => setBacktestOverlayActive(false)}
+              turtleData={activeSignal?.turtleData}
+              turtleSettings={strategySettings.turtlePro || DEFAULT_TURTLE_CONFIG}
+              onUpdateTurtleSettings={handleUpdateTurtleSettings}
+              ptjData={activeSignal?.ptjData}
+              ptjSettings={strategySettings.ptjPro || DEFAULT_PTJ_CONFIG}
+              onUpdatePtjSettings={handleUpdatePtjSettings}
+              onSelectStrategy={(s) => void handleSelectStrategy(s as StrategyName)}
             />
 
             <div>
@@ -1941,9 +2080,9 @@ export default function App() {
                   <span className="text-slate-400">Mode:</span>
                   <span className="font-mono font-bold">
                     {diagnostics?.authVerified ? (
-                      <span className="text-emerald-400">REAL</span>
+                      <span className="text-amber-300">REAL LIVE</span>
                     ) : (
-                      <span className="text-slate-400">UNKNOWN</span>
+                      <span className="text-slate-400">UNLINKED</span>
                     )}
                   </span>
                 </div>
@@ -1951,14 +2090,14 @@ export default function App() {
                 <div className="flex items-center justify-between p-3 rounded-xl sabaa-well">
                   <span className="text-slate-400">Balance:</span>
                   <span className="font-mono font-bold text-base tabular-nums">
-                    {diagnostics?.account.balance !== null && diagnostics?.account.balance !== undefined ? (
+                    {diagnostics?.authVerified && diagnostics?.account.balance !== null && diagnostics?.account.balance !== undefined ? (
                       <span className="text-emerald-400">
                         ${diagnostics.account.balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                       </span>
                     ) : diagnostics?.subsystems.account === 'LOADING' ? (
                       <span className="text-xs text-amber-400 font-sans animate-pulse">Loading balance...</span>
                     ) : (
-                      <span className="text-xs text-slate-500 font-sans">Unavailable</span>
+                      <span className="text-xs text-amber-300 font-sans">يرجى ربط حساب SSD الخاص بك أولًا</span>
                     )}
                   </span>
                 </div>
@@ -2000,6 +2139,8 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            <UserApiKeySection onConnectionChanged={() => void fetchStatus()} />
           </div>
         )}
 
@@ -2014,6 +2155,7 @@ export default function App() {
         {/* VIEW 11: SETTINGS */}
         {activeTab === 'settings' && (
           <div className="space-y-6">
+            <UserApiKeySection onConnectionChanged={() => void fetchStatus()} />
             <StrategiesConfigPanel
               settings={strategySettings}
               onUpdateSettings={handleUpdateConfigSettings}
@@ -2041,6 +2183,14 @@ export default function App() {
           />
         )}
 
+        {/* VIEW: SBAA ENGINEERING AUDIT & EDUCATIONAL LAB */}
+        {activeTab === 'sbaa_audit' && (
+          <SbaaAuditDashboard
+            activeAsset={selectedAsset}
+            timeframe={selectedTimeframe}
+          />
+        )}
+
         {/* VIEW 16: STEALTH AUTO-TRADER */}
         {activeTab === 'autotrader' && (
           <AutoTraderView
@@ -2049,6 +2199,11 @@ export default function App() {
             accountBalance={diagnostics?.account?.balance ?? null}
             isDemoAccount={false}
           />
+        )}
+
+        {/* VIEW 16B: SBAA BOOKMAP PRO – GLOBAL FOREX ONLY */}
+        {activeTab === 'bookmap' && (
+          <BookmapView onNavigateTab={(tab) => setActiveTab(tab)} />
         )}
 
         {/* VIEW 17: RISK MANAGEMENT GUARDIAN */}

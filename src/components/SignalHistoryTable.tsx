@@ -275,14 +275,8 @@ export const SignalHistoryTable: React.FC<SignalHistoryTableProps> = ({
                       <td className="py-3 px-3 font-semibold text-slate-100 whitespace-nowrap">
                         <div className="flex items-center gap-1.5">
                           <span>{deal.asset}</span>
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
-                              deal.accountMode === 'DEMO'
-                                ? 'bg-sky-500/10 text-sky-400 border-sky-500/20'
-                                : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
-                            }`}
-                          >
-                            {deal.accountMode}
+                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold border bg-emerald-500/10 text-emerald-400 border-emerald-500/20">
+                            REAL
                           </span>
                         </div>
                       </td>

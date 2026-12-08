@@ -26,6 +26,11 @@ from strategies.support_resistance import SupportResistanceStrategy
 from strategies.breakout import BreakoutStrategy
 from strategies.smc import SmcStrategy
 
+PYTHON_PARENT_DIR = os.path.dirname(CURRENT_DIR)
+if PYTHON_PARENT_DIR not in sys.path:
+    sys.path.insert(0, PYTHON_PARENT_DIR)
+from trend_following_pro.trend_following import TrendFollowingProStrategy
+
 
 class StrategyRegistry:
     """سجل الاستراتيجيات المعتمدة"""
@@ -37,15 +42,32 @@ class StrategyRegistry:
             "bollinger_bands": BollingerBandsStrategy(),
             "support_resistance": SupportResistanceStrategy(),
             "breakout": BreakoutStrategy(),
-            "smc": SmcStrategy()
+            "smc": SmcStrategy(),
+            "trend_following_pro": TrendFollowingProStrategy(),
         }
 
     def get(self, strategy_id: str) -> Optional[BaseStrategy]:
-        clean_id = strategy_id.lower().strip().replace(" ", "_").replace("&", "").replace("+", "_")
-        for k, v in self._strategies.items():
-            if k == clean_id or k in clean_id or clean_id in k:
-                return v
-        return None
+        clean_id = strategy_id.lower().strip().replace(" ", "_").replace("-", "_").replace("&", "").replace("+", "_")
+        aliases = {
+            "ema": "ema_trend",
+            "ema_trend": "ema_trend",
+            "rsi_macd": "rsi_macd",
+            "rsi__macd": "rsi_macd",
+            "bollinger": "bollinger_bands",
+            "bollinger_bands": "bollinger_bands",
+            "bb": "bollinger_bands",
+            "sr": "support_resistance",
+            "support_resistance": "support_resistance",
+            "breakout": "breakout",
+            "smc": "smc",
+            "smart_money": "smc",
+            "smart_money_concepts": "smc",
+            "trend_following_pro": "trend_following_pro",
+            "trend_following": "trend_following_pro",
+            "tf_pro": "trend_following_pro",
+        }
+        canonical = aliases.get(clean_id, clean_id)
+        return self._strategies.get(canonical)
 
     def list_all(self) -> List[Dict[str, Any]]:
         return [
@@ -92,11 +114,12 @@ class TradingEngine:
             for c in candles_raw
         ]
 
-        # 1. تدقيق جودة وحداثة البيانات أولاً
+        # 1. تدقيق جودة وحداثة البيانات أولاً بما يتناسب مع الإطار الزمني
+        max_fresh = max(120, int(timeframe) * 4)
         val_res = self.validator.validate_candles(
             candles=candles,
             min_required=strategy.min_candles_required(),
-            max_freshness_seconds=900,
+            max_freshness_seconds=max_fresh,
             expected_timeframe_sec=timeframe
         )
 
@@ -104,7 +127,7 @@ class TradingEngine:
             return {
                 "decision": "WAIT",
                 "confidence": 0.0,
-                "reason": "فشل فحص سلامة البيانات: بيانات الأسعار ناقصة أو قديمة",
+                "reason": "فشل فحص سلامة البيانات: بيانات الأسعار ناقصة أو قديمة أو غير صالحة",
                 "rejection_reasons": val_res.errors,
                 "indicators": {},
                 "symbol": symbol,
@@ -149,6 +172,42 @@ class TradingEngine:
             for c in candles_raw
         ]
 
+        val_res = self.validator.validate_candles(
+            candles=candles,
+            min_required=1,
+            max_freshness_seconds=None
+        )
+        if not val_res.is_valid:
+            if strategy_id.lower() in ["all", "compare", "matrix"]:
+                return {
+                    "mode": "COMPARISON",
+                    "rejected_invalid_data": True,
+                    "errors": val_res.errors,
+                    "results": []
+                }
+            return {
+                "mode": "SINGLE",
+                "strategy": strategy_id,
+                "rejected_invalid_data": True,
+                "errors": val_res.errors,
+                "total_candles": len(candles),
+                "total_trades": 0,
+                "winning_trades": 0,
+                "losing_trades": 0,
+                "draw_trades": 0,
+                "max_consecutive_losses": 0,
+                "win_rate": 0.0,
+                "net_profit": 0.0,
+                "profit_factor": 0.0,
+                "max_drawdown_percent": 0.0,
+                "max_drawdown_usd": 0.0,
+                "avg_win": 0.0,
+                "avg_loss": 0.0,
+                "recent_trades": []
+            }
+
+        clean_candles = val_res.clean_candles
+
         # إذا طلب مقارنة كل الاستراتيجيات
         if strategy_id.lower() in ["all", "compare", "matrix"]:
             results = []
@@ -161,13 +220,15 @@ class TradingEngine:
                         stake_per_trade=stake,
                         payout_ratio=payout_ratio
                     )
-                    res = bt.run(candles)
+                    res = bt.run(clean_candles)
                     results.append({
                         "id": strat_info["id"],
                         "name": res.strategy_name,
                         "trades": res.total_trades,
                         "wins": res.winning_trades,
                         "losses": res.losing_trades,
+                        "draws": res.draw_trades,
+                        "max_consecutive_losses": res.max_consecutive_losses,
                         "win_rate": res.win_rate,
                         "net_profit": res.net_profit,
                         "profit_factor": res.profit_factor,
@@ -186,7 +247,7 @@ class TradingEngine:
             stake_per_trade=stake,
             payout_ratio=payout_ratio
         )
-        res = bt.run(candles)
+        res = bt.run(clean_candles)
 
         return {
             "mode": "SINGLE",
@@ -195,6 +256,8 @@ class TradingEngine:
             "total_trades": res.total_trades,
             "winning_trades": res.winning_trades,
             "losing_trades": res.losing_trades,
+            "draw_trades": res.draw_trades,
+            "max_consecutive_losses": res.max_consecutive_losses,
             "win_rate": res.win_rate,
             "net_profit": res.net_profit,
             "profit_factor": res.profit_factor,

@@ -7,6 +7,7 @@ import { activationManager } from '../services/ActivationManager';
 export interface VerifiedFirebaseUser {
   uid: string;
   email: string;
+  emailVerified: boolean;
   displayName?: string;
   photoURL?: string;
   cachedAt: number;
@@ -33,18 +34,18 @@ const TOKEN_CACHE_TTL_MS = 60_000;
 
 export function getFirebaseApiKey(): string {
   if (cachedFirebaseApiKey) return cachedFirebaseApiKey;
-  const envKey = process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || '';
-  if (envKey.trim()) {
-    cachedFirebaseApiKey = envKey.trim();
-    return cachedFirebaseApiKey;
-  }
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    cachedFirebaseApiKey = String(cfg?.apiKey || '').trim();
+    if (cfg?.apiKey && String(cfg.apiKey).trim()) {
+      cachedFirebaseApiKey = String(cfg.apiKey).trim();
+      return cachedFirebaseApiKey;
+    }
   } catch {
-    cachedFirebaseApiKey = '';
+    // fallback to environment variable
   }
+  const envKey = process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || '';
+  cachedFirebaseApiKey = envKey.trim();
   return cachedFirebaseApiKey;
 }
 
@@ -137,6 +138,7 @@ export async function verifyFirebaseIdToken(
     const verifiedUser: VerifiedFirebaseUser = {
       uid: String(u.localId),
       email: String(u.email).toLowerCase(),
+      emailVerified: u.emailVerified !== false,
       displayName: u.displayName || undefined,
       photoURL: u.photoUrl || undefined,
       cachedAt: nowMs,

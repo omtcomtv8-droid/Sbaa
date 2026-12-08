@@ -92,10 +92,11 @@ export class IchimokuStrategy {
       chikouBear = last.close < histBar26.close;
     }
 
-    const isPriceAboveCloud = last.close > cloudTop;
-    const isPriceBelowCloud = last.close < cloudBottom;
-    const isBullTk = tenkan > kijun && last.close > tenkan;
-    const isBearTk = tenkan < kijun && last.close < tenkan;
+    const minTkSpread = last.close * 0.00002;
+    const isPriceAboveCloud = last.close > cloudTop && last.close > last.open;
+    const isPriceBelowCloud = last.close < cloudBottom && last.close < last.open;
+    const isBullTk = (tenkan - kijun) >= minTkSpread && last.close > tenkan;
+    const isBearTk = (kijun - tenkan) >= minTkSpread && last.close < tenkan;
 
     const bullishConditions: StrategyCondition[] = [
       {

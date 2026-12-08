@@ -190,7 +190,8 @@ export class PocketOptionService {
     balance: null,
     balanceStatus: 'UNAVAILABLE',
     currency: 'USD',
-    isDemo: true,
+    isDemo: false,
+    accountMode: 'REAL',
     uidMasked: null,
     lastUpdated: null,
     connectionId: null,
@@ -224,7 +225,7 @@ export class PocketOptionService {
   private socketConnected: boolean = false;
   private engineIoConnected: boolean = false;
   private socketIoConnected: boolean = false;
-  private authDemoFallbackAttempted: number | null = null;
+  private authModeFallbackAttempted: number | null = null;
 
   private candleBuilder: CandleBuilder;
   private assetsMap: Map<string, AssetInfo> = new Map();
@@ -494,7 +495,7 @@ export class PocketOptionService {
   }
 
   public getAccountMode(): AccountMode {
-    return this.accountManager ? this.accountManager.getActiveMode() : 'DEMO';
+    return this.accountManager ? this.accountManager.getActiveMode() : 'REAL';
   }
 
   public static parseCredentials(
@@ -853,6 +854,7 @@ export class PocketOptionService {
     this.sessionStatus = 'none';
     this.lastAuthResponse = null;
     this.authValidationResult = null;
+    this.authModeFallbackAttempted = null;
 
     // First parse credentials from token to auto-detect mode from payload if present
     const preParsed = PocketOptionAuthManager.parse({
@@ -861,14 +863,14 @@ export class PocketOptionService {
       uid,
     });
 
-    // Determine target mode: explicit isDemo takes highest precedence
+    // Determine target mode: explicit isDemo takes highest precedence, then payload isDemo, defaulting to REAL
     let targetMode: AccountMode;
     if (isDemo !== undefined && isDemo !== null) {
       targetMode = isDemo ? 'DEMO' : 'REAL';
     } else if (preParsed.detectedModeFromPayload) {
       targetMode = preParsed.detectedModeFromPayload;
     } else {
-      targetMode = this.accountManager.getActiveMode();
+      targetMode = 'REAL';
     }
 
     if (endpoint) {
@@ -876,15 +878,20 @@ export class PocketOptionService {
     }
     this.endpoint = this.getEffectiveEndpoint(targetMode, newSessionToken);
 
+    const cleanExplicitUid =
+      uid !== undefined && uid !== null && /^\d+$/.test(String(uid).trim()) && Number(uid) > 0
+        ? Number(String(uid).trim())
+        : null;
+
     const parsed = PocketOptionAuthManager.parse({
       sessionToken: newSessionToken,
       expectedMode: targetMode,
       isDemo: targetMode === 'DEMO',
-      uid,
+      uid: cleanExplicitUid,
       endpoint: this.endpoint,
     });
 
-    const finalUid = parsed.uid || (uid ? parseInt(String(uid), 10) : null);
+    const finalUid = parsed.uid || cleanExplicitUid;
 
     if (this.accountManager.getActiveMode() !== targetMode) {
       this.accountManager.switchMode(targetMode);
@@ -1019,7 +1026,7 @@ export class PocketOptionService {
 
   public reconnectExplicit(): void {
     this.isExplicitlyClosed = false;
-    this.authDemoFallbackAttempted = null;
+    this.authModeFallbackAttempted = null;
     this.authError = null;
     this.sessionStatus = 'active';
     this.subsystems.auth = 'none';
@@ -1529,6 +1536,14 @@ export class PocketOptionService {
       return;
     }
 
+    const outboundPayload = PocketOptionAuthManager.buildCanonicalPayload(
+      parsed.session,
+      snapshot.mode,
+      parsed.uid,
+      parsed.platform,
+      { isFastHistory: true, isOptimized: true }
+    );
+
     this.subsystems.auth = 'pending';
     this.subsystems.overall = 'AUTHENTICATING';
     this.authError = null;
@@ -1536,13 +1551,13 @@ export class PocketOptionService {
 
     this.log(`[AUTH] Dispatching canonical authentication frame (Conn ID: ${connId || this.activeConnectionId}, Gen: ${snapshot.generation})`);
     this.log(
-      `[AUTH] Target: ${this.endpoint} | Mode: ${snapshot.mode} (isDemo: ${snapshot.isDemo}) | UID: ${
+      `[AUTH] Target: ${this.endpoint} | Mode: ${snapshot.mode} (wire isDemo: ${snapshot.isDemo}) | UID: ${
         PocketOptionAuthManager.maskUid(snapshot.uid) || (snapshot.isDemo === 1 ? '0 (DEMO)' : 'MISSING')
       } | Platform: ${snapshot.platform}`
     );
 
     this.authEventSent = true;
-    this.sendPacket(validation.packet!);
+    this.sendPacket(outboundPayload.packet);
 
     if (this.authTimeout) clearTimeout(this.authTimeout);
     this.authTimeout = setTimeout(() => {
@@ -1678,16 +1693,8 @@ export class PocketOptionService {
       }
     }
 
-    // If server sent verified UID in successauth and we lacked it, persist it
-    if (detectedUid && (!updatedAcc.uid || updatedAcc.uid === 0)) {
-      this.accountManager.setCredentials({
-        mode: activeMode,
-        sessionToken: this.accountManager.getActiveContext().sessionToken,
-        uid: detectedUid,
-      });
-      this.accountInfo = this.accountManager.buildAccountInfo();
-      this.authUid = this.accountInfo.uidMasked;
-    }
+    // Note: setAuthSuccess above already persisted detectedUid into active context safely
+    // without incrementing sessionGeneration or invalidating the active socket connection.
 
     // Explicit confirmation log requirement: Connected to DEMO Account / Connected to REAL Account
     const confirmationMsg = `Connected to ${activeMode} Account`;
@@ -1704,7 +1711,7 @@ export class PocketOptionService {
       this.processUpdateBalance(eb.payload, connId, generation);
     }
 
-    this.authDemoFallbackAttempted = null;
+    this.authModeFallbackAttempted = null;
 
     // Request account balance through multiple canonical protocol methods
     if (this.subsystems.account !== 'LIVE') {
@@ -1769,43 +1776,57 @@ export class PocketOptionService {
 
     const activeMode = this.accountManager.getActiveMode();
     const activeCtx = this.accountManager.getActiveContext();
+    const effectiveGen = generation || this.accountManager.getSessionGeneration();
 
-    // Automatic Session Bridge Fallback for DEMO mode:
-    // If the server rejected direct DEMO (isDemo: 1) auth (e.g. session was created while in REAL mode on Pocket Option),
-    // automatically attempt session authentication with isDemo: 0 and then switch to DEMO mode upon success.
+    // Automatic Fresh-Socket REAL Account Fallback:
+    // If DEMO (isDemo:1) is rejected by the broker (NotAuthorized / ServerDisconnect(41)) because the
+    // pasted SSD session belongs to a REAL account, switch cleanly to REAL (isDemo:0) and reconnect
+    // so accountMode, balance, and trades truthfully reflect REAL instead of mislabeling as DEMO.
     const norm = eventName.toLowerCase();
     if (
       activeMode === 'DEMO' &&
-      this.authDemoFallbackAttempted !== (generation || this.accountManager.getSessionGeneration()) &&
-      (norm === 'notauthorized' || norm === 'failauth') &&
-      this.ws &&
-      this.ws.readyState === WebSocket.OPEN
+      this.authModeFallbackAttempted !== effectiveGen &&
+      (norm === 'notauthorized' || norm === 'failauth' || norm.includes('serverdisconnect'))
     ) {
-      this.authDemoFallbackAttempted = generation || this.accountManager.getSessionGeneration();
-      this.log('[AUTH] Pocket Option rejected direct isDemo:1 frame. Attempting session bridge with isDemo:0, then auto-switching to DEMO...', 'info');
-
-      const bridgePacket = PocketOptionAuthManager.buildCanonicalPayload(
-        activeCtx.sessionToken,
-        'REAL',
-        activeCtx.uid,
-        activeCtx.platform
-      );
-      this.sendPacket(bridgePacket.packet);
-
-      if (this.authTimeout) clearTimeout(this.authTimeout);
-      this.authTimeout = setTimeout(() => {
-        if (this.subsystems.auth === 'pending') {
-          this.handleAuthFailure('AuthTimeout', { reason: 'Bridge auth timed out' }, connId, generation);
+      const nextGen = this.accountManager.switchMode('REAL');
+      this.accountManager.setCredentials({
+        mode: 'REAL',
+        sessionToken: activeCtx.sessionToken,
+        uid: activeCtx.uid,
+        platform: activeCtx.platform,
+      });
+      const finalGen = this.accountManager.getSessionGeneration();
+      this.authModeFallbackAttempted = finalGen;
+      for (const h of this.pendingHandshakes) {
+        if (h.generation === effectiveGen || h.generation === nextGen) {
+          h.generation = finalGen;
         }
-      }, 10000);
+      }
+      this.endpoint = this.getEffectiveEndpoint('REAL', activeCtx.sessionToken);
+      this.accountInfo = this.accountManager.buildAccountInfo();
+      this.log(
+        `[AUTH] DEMO auth rejected (${eventName}). Switching honestly to REAL mode (isDemo: 0) and reconnecting...`,
+        'info'
+      );
+      this.cleanCurrentSocket();
+      this.connect();
       return;
     }
 
     const maskedSession = PocketOptionAuthManager.maskSecret(activeCtx.sessionToken);
     const maskedUid = PocketOptionAuthManager.maskUid(activeCtx.uid);
 
-    const reason = `Pocket Option Authentication Rejected (${eventName}): The session token is invalid, expired, or unauthorized for ${activeMode} account.`;
-    this.accountManager.setAuthFailure(this.accountManager.getSessionGeneration(), activeMode, reason, eventName);
+    const missingUidHint =
+      !activeCtx.uid || activeCtx.uid <= 0
+        ? 'يرجى إدخال رقم الحساب (UID) أو لصق الحزمة الكاملة 42["auth",{...}] لأن رمز الجلسة المختصر لا يحتوي على UID.'
+        : 'تأكد من أن رمز الجلسة جديد ولم تنتهِ صلاحيته في Pocket Option.';
+
+    const reason =
+      norm === 'authtimeout' && (!activeCtx.uid || activeCtx.uid <= 0)
+        ? `انتهت مهلة المصادقة مع Pocket Option لعدم وجود رقم الحساب (UID). ${missingUidHint}`
+        : `فشل التحقق من جلسة Pocket Option (${eventName}): ${missingUidHint}`;
+
+    this.accountManager.setAuthFailure(effectiveGen, activeMode, reason, eventName);
 
     this.lastAuthResponse = eventName;
     this.authVerified = false;
@@ -2089,9 +2110,9 @@ export class PocketOptionService {
   }
 
   /**
-   * Live real-money broker dispatch is strictly disabled; all deals execute inside per-user isolated demo workspaces.
+   * Executes a live order directly on the user's connected Pocket Option account via Socket.IO (`42["openOrder", ...]`).
    */
-  public async openDeal(_params: {
+  public async openDeal(params: {
     asset?: string;
     amount: number;
     action: 'call' | 'put' | 'buy' | 'sell';
@@ -2103,13 +2124,89 @@ export class PocketOptionService {
     success: boolean;
     deal?: any;
     error?: string;
+    errorCode?: string;
     requestId?: number;
   }> {
-    this.log('[PO-TRADE] Real-money order dispatch blocked: platform operates in isolated demo simulation mode only.', 'warn');
-    return {
-      success: false,
-      error: 'تم تعطيل التداول بأموال حقيقية؛ يتم تنفيذ الصفقات حصرياً على الحساب التجريبي المعزول للمستخدم.',
+    const rawAmount = Number(params.amount);
+    if (!Number.isFinite(rawAmount) || rawAmount < 1 || rawAmount > 1000) {
+      return {
+        success: false,
+        errorCode: 'INVALID_AMOUNT',
+        error: 'مبلغ الصفقة يجب أن يكون بين $1.00 و $1000.00.',
+      };
+    }
+
+    if (!this.isConnected() || !this.authVerified || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return {
+        success: false,
+        errorCode: 'SSD_NOT_LINKED',
+        error: 'يرجى ربط حساب SSD الخاص بك أولًا',
+      };
+    }
+
+    const cleanAmount = Math.round(rawAmount * 100) / 100;
+    const activeBalance = this.accountInfo?.balance;
+    if (typeof activeBalance === 'number' && Number.isFinite(activeBalance) && cleanAmount > activeBalance) {
+      return {
+        success: false,
+        errorCode: 'INSUFFICIENT_BALANCE',
+        error: `الرصيد المتاح ($${activeBalance.toFixed(2)}) غير كافٍ لمبلغ الصفقة ($${cleanAmount.toFixed(2)}).`,
+      };
+    }
+
+    const targetAsset = params.asset || this.activeAsset || 'EURUSD_otc';
+    const rawAct = String(params.action || 'call').toLowerCase();
+    const targetAction: 'call' | 'put' = rawAct === 'put' || rawAct === 'sell' ? 'put' : 'call';
+    const targetTime = Math.max(5, Number(params.time) || this.timeframe || 60);
+    const activeMode = this.accountManager.getActiveMode();
+    const isDemoVal: 0 | 1 = activeMode === 'DEMO' ? 1 : 0;
+    const requestId = Math.floor(Date.now() / 1000) * 1000 + Math.floor(Math.random() * 999);
+
+    const orderPayload = {
+      asset: targetAsset,
+      amount: cleanAmount,
+      action: targetAction,
+      isDemo: isDemoVal,
+      requestId,
+      optionType: 100,
+      time: targetTime,
     };
+
+    this.log(
+      `[PO-TRADE] Dispatching ${activeMode} order #${requestId}: ${targetAction.toUpperCase()} ${targetAsset} $${cleanAmount} (${targetTime}s)`
+    );
+
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingDealOrders.has(requestId)) {
+          this.pendingDealOrders.delete(requestId);
+          resolve({
+            success: false,
+            errorCode: 'ORDER_TIMEOUT',
+            error: 'انتهت مهلة انتظار تأكيد تنفيذ الصفقة من خادم Pocket Option (12 ثانية).',
+            requestId,
+          });
+        }
+      }, 12000);
+
+      this.pendingDealOrders.set(requestId, {
+        resolve,
+        timer,
+        params: {
+          asset: targetAsset,
+          amount: cleanAmount,
+          action: targetAction,
+          isDemo: isDemoVal,
+          requestId,
+          time: targetTime,
+          strategyName: params.strategyName,
+          reasons: params.reasons,
+          confluenceScore: params.confluenceScore,
+        },
+      });
+
+      this.sendPacket(`42${JSON.stringify(['openOrder', orderPayload])}`);
+    });
   }
 
   private processDealSuccess(payload: any): void {

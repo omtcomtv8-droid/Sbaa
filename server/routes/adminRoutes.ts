@@ -1,7 +1,8 @@
 import { Router, Request, Response } from 'express';
 import { adminAuthService } from '../services/AdminAuthService';
-import { ActivationManager } from '../services/ActivationManager';
+import { ActivationManager, ActivationServiceError } from '../services/ActivationManager';
 import { dbService } from '../services/DatabaseService';
+import { verifyFirebaseIdToken } from '../utils/authVerifier';
 
 function getAdminToken(req: Request): string | null {
   const headerToken = req.headers['x-admin-token'] as string;
@@ -10,6 +11,8 @@ function getAdminToken(req: Request): string | null {
   if (authHeader && authHeader.startsWith('Bearer ')) {
     return authHeader.substring(7);
   }
+  const bodyToken = req.body?.adminToken;
+  if (typeof bodyToken === 'string' && bodyToken.trim()) return bodyToken.trim();
   return req.cookies?.sabaa_admin_token || null;
 }
 
@@ -107,10 +110,39 @@ export function createAdminRouter(): Router {
     try {
       const firebaseIdToken = getFirebaseIdToken(req);
       await activationManager.sweepExpiredLicenses(firebaseIdToken);
-      const stats = await activationManager.getDashboardStats(firebaseIdToken);
-      res.json({ success: true, stats, cloudConnected: Boolean(firebaseIdToken) });
+      const [stats, cloudStatus] = await Promise.all([
+        activationManager.getDashboardStats(firebaseIdToken),
+        dbService.getAllActivationCodesWithStatus(firebaseIdToken),
+      ]);
+      res.json({
+        success: true,
+        stats,
+        cloudConnected: cloudStatus.cloudConnected,
+        cloudPermissionDenied: cloudStatus.cloudPermissionDenied,
+        cloudError: cloudStatus.cloudError,
+        databaseInfo: dbService.getCloudConfigSummary(),
+      });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(500).json({ success: false, errorCode: 'SERVER_ERROR', error: err.message });
+    }
+  });
+
+  // GET /api/admin/codes/inspect?code=SABAA-...
+  router.get('/codes/inspect', async (req: Request, res: Response) => {
+    try {
+      const firebaseIdToken = getFirebaseIdToken(req);
+      const rawCode = typeof req.query.code === 'string' ? req.query.code : '';
+      if (!rawCode.trim()) {
+        return res.status(400).json({
+          success: false,
+          errorCode: 'INVALID_INPUT',
+          error: 'يرجى إدخال كود التفعيل المراد فحصه.',
+        });
+      }
+      const inspection = await activationManager.inspectCode(rawCode, firebaseIdToken);
+      res.json(inspection);
+    } catch (err: any) {
+      res.status(500).json({ success: false, errorCode: 'DATABASE_ERROR', error: err.message });
     }
   });
 
@@ -119,15 +151,78 @@ export function createAdminRouter(): Router {
     try {
       const firebaseIdToken = getFirebaseIdToken(req);
       if (!firebaseIdToken) {
-        return res.status(400).json({
+        return res.status(401).json({
           success: false,
+          errorCode: 'AUTH_ERROR',
+          cloudConnected: false,
+          cloudPermissionDenied: false,
           error: 'يرجى تسجيل الدخول بحساب Google المعتمد للمالك لتفعيل المزامنة السحابية.',
         });
       }
+
+      const verified = await verifyFirebaseIdToken(firebaseIdToken);
+      if (verified.rateLimited) {
+        res.setHeader('Retry-After', String(verified.retryAfterSec || 15));
+        return res.status(429).json({
+          success: false,
+          errorCode: 'RATE_LIMITED',
+          cloudConnected: false,
+          retryAfterSeconds: verified.retryAfterSec || 15,
+          error: 'تم تجاوز الحد المؤقت للطلبات. يرجى الانتظار قليلاً والمحاولة مجدداً.',
+        });
+      }
+      if (!verified.ok || !verified.user) {
+        return res.status(401).json({
+          success: false,
+          errorCode: 'AUTH_ERROR',
+          cloudConnected: false,
+          cloudPermissionDenied: true,
+          error: verified.error || 'جلسة Google منتهية أو غير صالحة. يرجى إعادة تسجيل الدخول.',
+        });
+      }
+      if (!verified.user.emailVerified) {
+        return res.status(403).json({
+          success: false,
+          errorCode: 'AUTH_ERROR',
+          cloudConnected: false,
+          cloudPermissionDenied: true,
+          activeEmail: verified.user.email,
+          error: `البريد الإلكتروني (${verified.user.email}) غير موثق في Google. يرجى التبديل إلى حساب مالك موثق.`,
+        });
+      }
+
       const summary = await dbService.syncCloudStateForAdmin(firebaseIdToken);
-      res.json(summary);
+      if (!summary.success) {
+        if (summary.permissionDenied) {
+          return res.status(403).json({
+            ...summary,
+            errorCode: 'AUTH_ERROR',
+            cloudConnected: false,
+            cloudPermissionDenied: true,
+            activeEmail: verified.user.email,
+            error: `الحساب المرتبط حالياً (${verified.user.email}) لا يملك صلاحية المدير للمزامنة السحابية. يرجى التبديل إلى حساب المالك المعتمد.`,
+          });
+        }
+        return res.status(500).json({
+          ...summary,
+          errorCode: 'DATABASE_ERROR',
+          cloudConnected: false,
+        });
+      }
+
+      res.json({
+        ...summary,
+        cloudConnected: true,
+        cloudPermissionDenied: false,
+        activeEmail: verified.user.email,
+      });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(500).json({
+        success: false,
+        errorCode: 'DATABASE_ERROR',
+        cloudConnected: false,
+        error: err.message,
+      });
     }
   });
 
@@ -138,7 +233,8 @@ export function createAdminRouter(): Router {
       await activationManager.sweepExpiredLicenses(firebaseIdToken);
       const search = (req.query.search as string) || '';
       const status = (req.query.status as string) || 'ALL';
-      let codes = await dbService.getAllActivationCodes(firebaseIdToken);
+      const cloudResult = await dbService.getAllActivationCodesWithStatus(firebaseIdToken);
+      let codes = cloudResult.codes;
 
       if (status && status !== 'ALL') {
         codes = codes.filter((c) => c.status === status);
@@ -153,17 +249,67 @@ export function createAdminRouter(): Router {
         );
       }
 
-      res.json({ success: true, codes, cloudConnected: Boolean(firebaseIdToken) });
+      res.json({
+        success: true,
+        codes,
+        cloudConnected: cloudResult.cloudConnected,
+        cloudPermissionDenied: cloudResult.cloudPermissionDenied,
+        cloudError: cloudResult.cloudError,
+        databaseInfo: dbService.getCloudConfigSummary(),
+      });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(500).json({ success: false, errorCode: 'DATABASE_ERROR', error: err.message });
     }
   });
 
   // POST /api/admin/codes/generate
   router.post('/codes/generate', async (req: Request, res: Response) => {
+    let activeEmail: string | undefined;
     try {
       const adminUser = (req as any).adminUser || 'admin';
       const firebaseIdToken = getFirebaseIdToken(req);
+      if (!firebaseIdToken) {
+        return res.status(401).json({
+          success: false,
+          errorCode: 'AUTH_ERROR',
+          cloudSynced: false,
+          cloudPermissionDenied: false,
+          error: 'يلزم ربط حساب المالك عبر Google (المزامنة السحابية) قبل إنشاء الأكواد لضمان حفظها في قاعدة البيانات المشتركة.',
+        });
+      }
+
+      const verified = await verifyFirebaseIdToken(firebaseIdToken);
+      if (verified.rateLimited) {
+        res.setHeader('Retry-After', String(verified.retryAfterSec || 15));
+        return res.status(429).json({
+          success: false,
+          errorCode: 'RATE_LIMITED',
+          cloudSynced: false,
+          retryAfterSeconds: verified.retryAfterSec || 15,
+          error: 'تم تجاوز حد الطلبات المؤقت. يرجى الانتظار قليلاً ثم المحاولة مجدداً.',
+        });
+      }
+      if (!verified.ok || !verified.user) {
+        return res.status(401).json({
+          success: false,
+          errorCode: 'AUTH_ERROR',
+          cloudSynced: false,
+          cloudPermissionDenied: true,
+          error: verified.error || 'جلسة Google الخاصة بالمالك منتهية أو غير صالحة. يرجى إعادة ربط حساب Google.',
+        });
+      }
+      if (!verified.user.emailVerified) {
+        return res.status(403).json({
+          success: false,
+          errorCode: 'AUTH_ERROR',
+          cloudSynced: false,
+          cloudPermissionDenied: true,
+          activeEmail: verified.user.email,
+          error: `البريد الإلكتروني (${verified.user.email}) غير موثق في Google. يرجى التبديل إلى حساب مالك موثق.`,
+        });
+      }
+
+      activeEmail = verified.user.email;
       const { count = 1, durationHours = 720, customHours, exactExpiration, maxDevices = 1, boundUserEmail } = req.body;
 
       const codes = await activationManager.generateCodes({
@@ -173,13 +319,39 @@ export function createAdminRouter(): Router {
         exactExpiration,
         maxDevices: Number(maxDevices),
         boundUserEmail,
-        createdBy: adminUser,
+        createdBy: verified.user.email || adminUser,
         firebaseIdToken,
       });
 
-      res.json({ success: true, codes, cloudSynced: Boolean(firebaseIdToken) });
+      res.json({
+        success: true,
+        codes,
+        cloudSynced: true,
+        cloudPermissionDenied: false,
+        activeEmail,
+        databaseInfo: dbService.getCloudConfigSummary(),
+      });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      if (err instanceof ActivationServiceError) {
+        const isPermDenied = err.statusCode === 403 || err.errorCode === 'AUTH_ERROR';
+        return res.status(err.statusCode).json({
+          success: false,
+          errorCode: err.errorCode,
+          cloudSynced: false,
+          cloudPermissionDenied: isPermDenied,
+          activeEmail,
+          error:
+            isPermDenied && activeEmail
+              ? `الحساب المرتبط حالياً (${activeEmail}) لا يملك صلاحية توليد الأكواد في السحابة. يرجى التبديل إلى حساب المالك المعتمد.`
+              : err.message,
+        });
+      }
+      res.status(500).json({
+        success: false,
+        errorCode: 'DATABASE_ERROR',
+        cloudSynced: false,
+        error: err.message || 'تعذر حفظ الكود في قاعدة البيانات.',
+      });
     }
   });
 
@@ -193,11 +365,14 @@ export function createAdminRouter(): Router {
 
       const ok = await activationManager.revokeCode(id, adminUser, reason, undefined, firebaseIdToken);
       if (!ok) {
-        return res.status(404).json({ success: false, error: 'Activation code not found.' });
+        return res.status(404).json({ success: false, errorCode: 'CODE_NOT_FOUND', error: 'Activation code not found.' });
       }
       res.json({ success: true });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      if (err instanceof ActivationServiceError) {
+        return res.status(err.statusCode).json({ success: false, errorCode: err.errorCode, error: err.message });
+      }
+      res.status(500).json({ success: false, errorCode: 'DATABASE_ERROR', error: err.message });
     }
   });
 
@@ -211,11 +386,14 @@ export function createAdminRouter(): Router {
 
       const ok = await activationManager.toggleCode(id, adminUser, Boolean(enabled), firebaseIdToken);
       if (!ok) {
-        return res.status(404).json({ success: false, error: 'Activation code not found.' });
+        return res.status(404).json({ success: false, errorCode: 'CODE_NOT_FOUND', error: 'Activation code not found.' });
       }
       res.json({ success: true });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      if (err instanceof ActivationServiceError) {
+        return res.status(err.statusCode).json({ success: false, errorCode: err.errorCode, error: err.message });
+      }
+      res.status(500).json({ success: false, errorCode: 'DATABASE_ERROR', error: err.message });
     }
   });
 
@@ -232,7 +410,10 @@ export function createAdminRouter(): Router {
       }
       res.json(result);
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      if (err instanceof ActivationServiceError) {
+        return res.status(err.statusCode).json({ success: false, errorCode: err.errorCode, error: err.message });
+      }
+      res.status(500).json({ success: false, errorCode: 'DATABASE_ERROR', error: err.message });
     }
   });
 
@@ -249,7 +430,10 @@ export function createAdminRouter(): Router {
       }
       res.json(result);
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      if (err instanceof ActivationServiceError) {
+        return res.status(err.statusCode).json({ success: false, errorCode: err.errorCode, error: err.message });
+      }
+      res.status(500).json({ success: false, errorCode: 'DATABASE_ERROR', error: err.message });
     }
   });
 
@@ -269,11 +453,14 @@ export function createAdminRouter(): Router {
         firebaseIdToken
       );
       if (!result.success) {
-        return res.status(404).json({ success: false, error: 'Activation code not found.' });
+        return res.status(404).json({ success: false, errorCode: 'CODE_NOT_FOUND', error: 'Activation code not found.' });
       }
       res.json(result);
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      if (err instanceof ActivationServiceError) {
+        return res.status(err.statusCode).json({ success: false, errorCode: err.errorCode, error: err.message });
+      }
+      res.status(500).json({ success: false, errorCode: 'DATABASE_ERROR', error: err.message });
     }
   });
 
@@ -287,11 +474,14 @@ export function createAdminRouter(): Router {
 
       const ok = await activationManager.changeDeviceLimit(id, adminUser, Number(maxDevices), firebaseIdToken);
       if (!ok) {
-        return res.status(404).json({ success: false, error: 'Activation code not found.' });
+        return res.status(404).json({ success: false, errorCode: 'CODE_NOT_FOUND', error: 'Activation code not found.' });
       }
       res.json({ success: true });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      if (err instanceof ActivationServiceError) {
+        return res.status(err.statusCode).json({ success: false, errorCode: err.errorCode, error: err.message });
+      }
+      res.status(500).json({ success: false, errorCode: 'DATABASE_ERROR', error: err.message });
     }
   });
 
@@ -330,6 +520,9 @@ export function createAdminRouter(): Router {
       }
       res.json({ success: true });
     } catch (err: any) {
+      if (err instanceof ActivationServiceError) {
+        return res.status(err.statusCode).json({ success: false, errorCode: err.errorCode, error: err.message });
+      }
       res.status(500).json({ success: false, error: err.message });
     }
   });
@@ -359,6 +552,9 @@ export function createAdminRouter(): Router {
       }
       res.json({ success: true });
     } catch (err: any) {
+      if (err instanceof ActivationServiceError) {
+        return res.status(err.statusCode).json({ success: false, errorCode: err.errorCode, error: err.message });
+      }
       res.status(500).json({ success: false, error: err.message });
     }
   });

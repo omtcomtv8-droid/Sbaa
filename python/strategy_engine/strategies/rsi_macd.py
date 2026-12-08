@@ -114,8 +114,9 @@ class RsiMacdStrategy(BaseStrategy):
 
         rsi = calc_rsi(closes, self.rsi_period)
         macd_val, signal_val, hist = calc_macd(closes)
+        _, _, prev_hist = calc_macd(closes[:-1])
 
-        if rsi is None or macd_val is None or signal_val is None or hist is None:
+        if rsi is None or macd_val is None or signal_val is None or hist is None or prev_hist is None:
             return StrategyDecision(
                 decision=DecisionType.WAIT,
                 confidence=0.0,
@@ -135,34 +136,34 @@ class RsiMacdStrategy(BaseStrategy):
 
         # شروط الزخم الصاعد:
         # RSI أعلى من 52 (خارج المنطقة الميتة 48-52) وليس في تشبع مفرط (>72)
-        # MACD Line أعلى من Signal Line وهستوجرام إيجابي بقيمة حقيقية (ليست ضوضاء مجهرية)
-        min_hist_magnitude = 0.00001
+        # MACD Line أعلى من Signal Line وهستوجرام إيجابي متوسع وبقيمة نسبية للسعر
+        min_hist_magnitude = max(1e-6, closes[-1] * 0.00001)
         rsi_bull = 52.0 <= rsi < 72.0
-        macd_bull = macd_val > signal_val and hist > min_hist_magnitude
+        macd_bull = macd_val > signal_val and hist > min_hist_magnitude and hist >= prev_hist and closes[-1] > closes[-2]
 
         # شروط الزخم الهابط:
         # RSI أسفل من 48 (خارج المنطقة الميتة 48-52) وليس في تشبع مفرط (<28)
-        # MACD Line أسفل من Signal Line وهستوجرام سلبي بقيمة حقيقية
+        # MACD Line أسفل من Signal Line وهستوجرام سلبي متوسع وبقيمة نسبية للسعر
         rsi_bear = 28.0 < rsi <= 48.0
-        macd_bear = macd_val < signal_val and hist < -min_hist_magnitude
+        macd_bear = macd_val < signal_val and hist < -min_hist_magnitude and hist <= prev_hist and closes[-1] < closes[-2]
 
         if rsi_bull and macd_bull:
-            confidence = min(92.0, 70.0 + (abs(hist) * 20000) + (rsi - 45))
+            confidence = min(92.0, 70.0 + (abs(hist) / max(1e-5, closes[-1]) * 20000) + (rsi - 45))
             return StrategyDecision(
                 decision=DecisionType.BUY,
                 confidence=round(confidence, 1),
-                reason=f"توافق زخم صاعد: RSI={rsi} مع تقاطع إيجابي لـ MACD (Hist={hist:+0.5f})",
+                reason=f"توافق زخم صاعد: RSI={rsi} مع تقاطع وتوسع إيجابي لـ MACD (Hist={hist:+0.5f})",
                 indicators=indicators,
                 strategy_name=self.name,
                 strategy_version=self.version
             )
 
         if rsi_bear and macd_bear:
-            confidence = min(92.0, 70.0 + (abs(hist) * 20000) + (55 - rsi))
+            confidence = min(92.0, 70.0 + (abs(hist) / max(1e-5, closes[-1]) * 20000) + (55 - rsi))
             return StrategyDecision(
                 decision=DecisionType.SELL,
                 confidence=round(confidence, 1),
-                reason=f"توافق زخم هابط: RSI={rsi} مع تقاطع سلبي لـ MACD (Hist={hist:+0.5f})",
+                reason=f"توافق زخم هابط: RSI={rsi} مع تقاطع وتوسع سلبي لـ MACD (Hist={hist:+0.5f})",
                 indicators=indicators,
                 strategy_name=self.name,
                 strategy_version=self.version

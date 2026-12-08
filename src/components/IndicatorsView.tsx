@@ -329,9 +329,15 @@ export const IndicatorsView: React.FC<IndicatorsViewProps> = ({
               </span>
             </div>
             <div className="sabaa-well px-3 py-2 flex justify-between">
+              <span className="text-slate-400">SMA (20):</span>
+              <span className="font-mono tabular-nums text-slate-100 font-bold">
+                {(indicators?.sma20 ?? indicators?.sma) ? (indicators?.sma20 ?? indicators?.sma)!.toFixed(5) : '--'}
+              </span>
+            </div>
+            <div className="sabaa-well px-3 py-2 flex justify-between">
               <span className="text-slate-400">SMA (50):</span>
               <span className="font-mono tabular-nums text-slate-100 font-bold">
-                {indicators?.sma ? indicators.sma.toFixed(5) : '--'}
+                {indicators?.sma50 ? indicators.sma50.toFixed(5) : '--'}
               </span>
             </div>
           </div>

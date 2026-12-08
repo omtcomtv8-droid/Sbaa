@@ -1,3 +1,7 @@
+import type { TurtleTradingProConfig, TurtleTradingProData } from './utils/turtleProEngine';
+import type { PtjProConfig, PtjProData } from './utils/ptjProEngine';
+export type { TurtleTradingProConfig, TurtleTradingProData, PtjProConfig, PtjProData };
+
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error';
 
 export type AccountStatus =
@@ -241,20 +245,29 @@ export type StrategyName =
   | 'bollinger_bounce'
   | 'stochastic'
   | 'cci'
+  | 'cci_strategy'
   | 'adx_trend'
   | 'atr_volatility'
   | 'parabolic_sar'
   | 'ichimoku'
+  | 'ichimoku_cloud'
   | 'pivot_point'
   | 'fibonacci'
   | 'price_action'
   | 'candlestick'
+  | 'candlestick_pattern'
   | 'support_resistance'
   | 'breakout'
   | 'market_structure'
+  | 'multi_confluence'
+  | 'supertrend'
+  | 'volume_flow'
   | 'gann_price_time'
   | 'elliott_wave'
   | 'darvas_box'
+  | 'trend_following_pro'
+  | 'turtle_pro'
+  | 'ptj_pro'
   | string;
 
 export type StrategyCalculationStatus =
@@ -393,6 +406,8 @@ export interface StrategyResult {
   gannData?: GannAnalysisData;
   elliottData?: ElliottWaveData;
   darvasData?: DarvasBoxData;
+  turtleData?: TurtleTradingProData;
+  ptjData?: PtjProData;
 }
 
 export interface SignalDecision {
@@ -559,6 +574,8 @@ export interface Signal {
   gannData?: GannAnalysisData;
   elliottData?: ElliottWaveData;
   darvasData?: DarvasBoxData;
+  turtleData?: TurtleTradingProData;
+  ptjData?: PtjProData;
 }
 
 export interface AnalysisSnapshot {
@@ -950,6 +967,8 @@ export interface StrategySettings {
   gannPriceTime?: GannPriceTimeConfig;
   elliottWave?: ElliottWaveConfig;
   darvasBox?: DarvasBoxConfig;
+  turtlePro?: TurtleTradingProConfig;
+  ptjPro?: PtjProConfig;
 }
 
 export type ViewTab =
@@ -958,7 +977,9 @@ export type ViewTab =
   | 'terminal'
   | 'execution'
   | 'sbaa'
+  | 'sbaa_audit'
   | 'autotrader'
+  | 'bookmap'
   | 'scanner'
   | 'risk'
   | 'portfolio'

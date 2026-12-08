@@ -306,8 +306,11 @@ export class GannPriceTimeStrategy {
       currentStatus: `Gann Range: ${range.toFixed(5)} | 50% Eq: ${equilibrium50.toFixed(5)} | 1x1: ${angle1x1Value.toFixed(5)} | Bars: ${elapsedBars}`,
     };
 
-    // Strict decision thresholds (no forced signals)
-    if (bullishScore >= 70 && bullishScore > bearishScore + 20 && isCandleCloseBullish) {
+    // Strict decision thresholds (no forced signals, requires meaningful swing range & solid candle)
+    const barRange = Math.max(1e-8, currentCandle.high - currentCandle.low);
+    const bodyRatio = Math.abs(currentCandle.close - currentCandle.open) / barRange;
+    const hasMeaningfulGannRange = range >= currentPrice * 0.0005 && bodyRatio >= 0.35;
+    if (hasMeaningfulGannRange && bullishScore >= 75 && bullishScore > bearishScore + 20 && isCandleCloseBullish) {
       return {
         strategyId: 'gann_price_time',
         strategyName: 'W.D. Gann Price/Time',
@@ -315,7 +318,9 @@ export class GannPriceTimeStrategy {
         score: (bullishScore / 100) * config.weight * 2,
         weight: config.weight,
         reasons: [
-          `Gann price/time structure confirms bullish expansion: price (${currentPrice.toFixed(5)}) holds above 1x1 angle (${angle1x1Value.toFixed(5)})`,
+          isAbove1x1
+            ? `Gann price/time structure confirms bullish expansion: price (${currentPrice.toFixed(5)}) holds above 1x1 angle (${angle1x1Value.toFixed(5)})`
+            : `Gann price/time structure confirms bullish expansion: price (${currentPrice.toFixed(5)}) holds above 50% equilibrium & 1x2 angle (${angle1x2Value.toFixed(5)})`,
           `Price trading above 50% equilibrium level (${equilibrium50.toFixed(5)}) with ${elapsedBars} bars elapsed from anchor`,
           isPriceTimeSquared
             ? `Price/Time squared (ratio: ${priceTimeSquareRatio}): mathematical harmonic turning point validated`
@@ -332,7 +337,7 @@ export class GannPriceTimeStrategy {
       };
     }
 
-    if (bearishScore >= 70 && bearishScore > bullishScore + 20 && isCandleCloseBearish) {
+    if (hasMeaningfulGannRange && bearishScore >= 75 && bearishScore > bullishScore + 20 && isCandleCloseBearish) {
       return {
         strategyId: 'gann_price_time',
         strategyName: 'W.D. Gann Price/Time',
@@ -340,7 +345,9 @@ export class GannPriceTimeStrategy {
         score: -(bearishScore / 100) * config.weight * 2,
         weight: config.weight,
         reasons: [
-          `Gann price/time structure confirms bearish expansion: price (${currentPrice.toFixed(5)}) broke below 1x1 angle (${angle1x1Value.toFixed(5)})`,
+          !isAbove1x1
+            ? `Gann price/time structure confirms bearish expansion: price (${currentPrice.toFixed(5)}) broke below 1x1 angle (${angle1x1Value.toFixed(5)})`
+            : `Gann price/time structure confirms bearish expansion: price (${currentPrice.toFixed(5)}) broke below 50% equilibrium & 1x2 angle (${angle1x2Value.toFixed(5)})`,
           `Price trading below 50% equilibrium level (${equilibrium50.toFixed(5)}) with ${elapsedBars} bars elapsed from anchor`,
           isPriceTimeSquared
             ? `Price/Time squared (ratio: ${priceTimeSquareRatio}): cyclical distribution phase validated`

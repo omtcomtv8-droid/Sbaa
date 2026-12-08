@@ -20,7 +20,7 @@ service cloud.firestore {
 
     function isAdmin() {
       return isVerifiedEmail() && (
-        request.auth.token.email.lower() == 'zakurmahmut@gmail.com'
+        request.auth.token.email.lower() in ['zakurmahmut@gmail.com', 'mrh494352@gmail.com']
         || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -122,12 +122,13 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'sessionToken', 'userId', 'codeId', 'expiresAt', 'status', 'createdAt', 'lastSeenAt'])
         && data.keys().hasOnly([
           'id', 'sessionToken', 'userId', 'userEmail', 'deviceToken',
-          'deviceId', 'codeId', 'expiresAt', 'status', 'createdAt', 'lastSeenAt'
+          'deviceId', 'codeId', 'code', 'expiresAt', 'status', 'createdAt', 'lastSeenAt'
         ])
         && isNonEmptyString(data.id, 256)
         && isNonEmptyString(data.sessionToken, 256)
         && isNonEmptyString(data.userId, 128)
         && isNonEmptyString(data.codeId, 128)
+        && (!('code' in data) || isNullableString(data.code, 64))
         && isNonEmptyString(data.expiresAt, 64)
         && data.status in ['ACTIVE', 'EXPIRED', 'REVOKED']
         && isNonEmptyString(data.createdAt, 64)
@@ -216,7 +217,7 @@ service cloud.firestore {
         && data.action in ['call', 'put']
         && data.amount is number && data.amount > 0 && data.amount <= 100000
         && data.openTime is number
-        && data.result in ['WIN', 'LOSS', 'DRAW', 'PENDING', 'WON', 'LOST', 'FAILED']
+        && data.result in ['WIN', 'LOSS', 'DRAW', 'PENDING', 'WON', 'LOST', 'FAILED', 'CANCELLED', 'REFUND']
         && isNonEmptyString(data.updatedAt, 64)
         && (!('ticketId' in data) || (data.ticketId is string && data.ticketId.size() <= 128))
         && (!('accountMode' in data) || data.accountMode in ['REAL', 'DEMO'])
@@ -230,26 +231,58 @@ service cloud.firestore {
         && (!('profit' in data) || data.profit is number)
         && (!('payout' in data) || data.payout is number)
         && (!('durationSec' in data) || data.durationSec is number)
-        && (!('reasons' in data) || (data.reasons is list && data.reasons.size() <= 20))
+        && (!('reasons' in data) || (data.reasons is list && data.reasons.size() <= 20 && (data.reasons.size() == 0 || data.reasons[0] is string)))
         && (!('confluenceScore' in data) || data.confluenceScore is number);
+    }
+
+    function isValidUserSsdConnection(data, connectionId) {
+      return data.keys().hasAll([
+          'id', 'user_id', 'provider', 'account_reference',
+          'connection_status', 'account_type', 'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'id', 'user_id', 'provider', 'account_reference',
+          'connection_status', 'account_type', 'endpoint',
+          'session_token_masked', 'demo_balance', 'last_error',
+          'created_at', 'updated_at', 'last_verified_at'
+        ])
+        && data.id == connectionId
+        && data.user_id == connectionId
+        && data.provider == 'pocket_option'
+        && data.account_type in ['REAL', 'DEMO']
+        && isNonEmptyString(data.account_reference, 64)
+        && data.connection_status in ['CONNECTED', 'CONNECTING', 'DISCONNECTED', 'FAILED', 'EXPIRED']
+        && isNonEmptyString(data.created_at, 64)
+        && isNonEmptyString(data.updated_at, 64)
+        && (!('endpoint' in data) || (data.endpoint is string && data.endpoint.size() <= 256))
+        && (!('session_token_masked' in data) || (data.session_token_masked is string && data.session_token_masked.size() <= 64))
+        && (!('demo_balance' in data) || data.demo_balance == null || (data.demo_balance is number && data.demo_balance >= 0 && data.demo_balance <= 10000000))
+        && (!('last_error' in data) || data.last_error == null || (data.last_error is string && data.last_error.size() <= 300))
+        && (!('last_verified_at' in data) || data.last_verified_at == null || isNonEmptyString(data.last_verified_at, 64));
     }
 
     // User Profile & Owned Subcollections
     match /users/{userId} {
       allow get: if isOwner(userId) || isAdmin();
       allow list: if isAdmin();
-      allow create: if (isOwner(userId) && (!('role' in request.resource.data) || request.resource.data.role == 'trader'))
-        || isAdmin()
-        ? (isValidId(userId) && isValidUserProfile(request.resource.data, userId))
-        : false;
+      allow create: if isValidId(userId)
+        && isValidUserProfile(request.resource.data, userId)
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && (!('role' in request.resource.data) || request.resource.data.role == 'trader')
+            && (!('status' in request.resource.data) || request.resource.data.status == 'ACTIVE')
+          )
+        );
       allow update: if (isAdmin() || (
           isOwner(userId)
-          && (!('role' in request.resource.data) || request.resource.data.role == resource.data.role || request.resource.data.role == 'trader')
-          && (!('status' in request.resource.data) || request.resource.data.status == resource.data.status)
+          && (!('role' in request.resource.data) || !('role' in resource.data) || request.resource.data.role == resource.data.role || request.resource.data.role == 'trader')
+          && (!('status' in request.resource.data) || ('status' in resource.data && request.resource.data.status == resource.data.status) || (!('status' in resource.data) && request.resource.data.status == 'ACTIVE'))
         ))
         && isValidUserProfile(request.resource.data, userId)
-        && request.resource.data.uid == resource.data.uid
-        && request.resource.data.createdAt == resource.data.createdAt;
+        && (!('uid' in resource.data) || request.resource.data.uid == resource.data.uid)
+        && (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt);
       allow delete: if false;
 
       match /connections/{connectionId} {
@@ -279,17 +312,20 @@ service cloud.firestore {
 
     // User Trades Collection (owned per userId)
     match /userTrades/{tradeId} {
-      allow get, list: if isAuthenticated() && resource.data.userId == request.auth.uid;
+      allow get: if isAuthenticated() && isValidId(tradeId) && resource.data.userId == request.auth.uid;
+      allow list: if isAuthenticated() && resource.data.userId == request.auth.uid;
       allow create: if isAuthenticated()
         && isValidId(tradeId)
         && tradeId.matches('^' + request.auth.uid + '_.*')
         && isValidUserTrade(request.resource.data, request.auth.uid);
       allow update: if isAuthenticated()
+        && isValidId(tradeId)
+        && tradeId.matches('^' + request.auth.uid + '_.*')
         && resource.data.userId == request.auth.uid
         && isValidUserTrade(request.resource.data, request.auth.uid)
         && request.resource.data.userId == resource.data.userId
         && request.resource.data.id == resource.data.id;
-      allow delete: if isAuthenticated() && resource.data.userId == request.auth.uid;
+      allow delete: if isAuthenticated() && isValidId(tradeId) && resource.data.userId == request.auth.uid;
     }
 
     // Admin Credential Hashes (strictly inaccessible to clients)
@@ -304,9 +340,8 @@ service cloud.firestore {
           resource == null
           || resource.data.boundUserId == request.auth.uid
           || (
-            resource.data.status == 'UNUSED'
-            && (!('boundUserId' in resource.data) || resource.data.boundUserId == null)
-            && (!('boundUserEmail' in resource.data) || resource.data.boundUserEmail == null || resource.data.boundUserEmail.lower() == request.auth.token.email.lower())
+            (!('boundUserId' in resource.data) || resource.data.boundUserId == null || resource.data.boundUserId == '')
+            && (!('boundUserEmail' in resource.data) || resource.data.boundUserEmail == null || resource.data.boundUserEmail == '' || (resource.data.boundUserEmail is string && resource.data.boundUserEmail.lower() == request.auth.token.email.lower()))
           )
         )
       );
@@ -330,9 +365,9 @@ service cloud.firestore {
             && (
               (
                 resource.data.status == 'UNUSED'
-                && (!('activatedAt' in resource.data) || resource.data.activatedAt == null)
-                && (!('boundUserId' in resource.data) || resource.data.boundUserId == null)
-                && (!('boundUserEmail' in resource.data) || resource.data.boundUserEmail == null || resource.data.boundUserEmail.lower() == request.auth.token.email.lower())
+                && (!('activatedAt' in resource.data) || resource.data.activatedAt == null || resource.data.activatedAt == '')
+                && (!('boundUserId' in resource.data) || resource.data.boundUserId == null || resource.data.boundUserId == '')
+                && (!('boundUserEmail' in resource.data) || resource.data.boundUserEmail == null || resource.data.boundUserEmail == '' || (resource.data.boundUserEmail is string && resource.data.boundUserEmail.lower() == request.auth.token.email.lower()))
                 && request.resource.data.status == 'ACTIVE'
                 && request.resource.data.boundUserId == request.auth.uid
               )
@@ -399,6 +434,27 @@ service cloud.firestore {
         && isValidAuditLog(request.resource.data)
         && (isAdmin() || isVerifiedEmail());
       allow update, delete: if false;
+    }
+
+    // Per-User Isolated SSD Connection Metadata (NO plaintext secrets allowed)
+    match /user_ssd_connections/{connectionId} {
+      allow get: if isValidId(connectionId) && (isOwner(connectionId) || isAdmin());
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.user_id == request.auth.uid);
+      allow create: if isOwner(connectionId)
+        && isValidId(connectionId)
+        && isValidUserSsdConnection(request.resource.data, connectionId);
+      allow update: if isOwner(connectionId)
+        && isValidId(connectionId)
+        && isValidUserSsdConnection(request.resource.data, connectionId)
+        && request.resource.data.id == resource.data.id
+        && request.resource.data.user_id == resource.data.user_id
+        && request.resource.data.created_at == resource.data.created_at
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'provider', 'account_reference', 'connection_status', 'account_type',
+          'endpoint', 'session_token_masked', 'demo_balance', 'last_error',
+          'updated_at', 'last_verified_at'
+        ]);
+      allow delete: if isOwner(connectionId) || isAdmin();
     }
   }
 }

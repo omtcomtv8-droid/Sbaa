@@ -6,6 +6,12 @@ import { Signal, StrategyResult, Candle } from './types';
 import { SbaaStrategyEngine } from './sbaa/SbaaStrategyEngine';
 import { SbaaPatternDetector } from './sbaa/SbaaPatternDetector';
 import { SbaaScoringEngine } from './sbaa/SbaaScoringEngine';
+import { QuantStrategySelector, QuantSelectionDecisionLog } from './sbaa/QuantStrategySelector';
+import { isTrendFollowingProStrategy, pythonStrategyBridge } from './PythonStrategyBridge';
+import { TURTLE_PRO_ID, TurtleTradingProStrategy } from './strategies/TurtleTradingProStrategy';
+import { evaluateTurtleTradingPro } from '../src/utils/turtleProEngine';
+import { PTJ_PRO_ID, PtjProStrategy } from './strategies/PtjProStrategy';
+import { evaluatePtjPro } from '../src/utils/ptjProEngine';
 
 export interface AutoTraderConfig {
   strategyId: string;       // 'sbaa' (SBAA Pro Engine), 'auto', 'confluence', or any of the 26 quantitative strategies
@@ -236,10 +242,12 @@ export class AutoTraderEngine {
 
   private candleBuilder?: any;
   private marketDataStore?: any;
+  private bookmapService?: any;
   private persistToDisk: boolean = true;
   private telegramNotifier?: AutoTraderTelegramNotifier;
   private stateFilePath: string;
   private tradesFilePath: string;
+  private scopeId?: string;
 
   constructor(
     private strategyEngine: StrategyEngine,
@@ -258,6 +266,7 @@ export class AutoTraderEngine {
     this.persistToDisk = persistToDisk;
     this.marketDataStore = marketDataStore;
     this.telegramNotifier = telegramNotifier;
+    this.scopeId = scopeId;
     const paths = resolveAutoTraderPaths(scopeId);
     this.stateFilePath = paths.stateFilePath;
     this.tradesFilePath = paths.tradesFilePath;
@@ -290,6 +299,10 @@ export class AutoTraderEngine {
 
   public setMarketDataStore(marketDataStore: any) {
     this.marketDataStore = marketDataStore;
+  }
+
+  public setBookmapService(bookmapService: any) {
+    this.bookmapService = bookmapService;
   }
 
   public setTelegramNotifier(notifier: AutoTraderTelegramNotifier) {
@@ -369,8 +382,10 @@ export class AutoTraderEngine {
     this.reconcilingTrades = true;
     try {
       const now = Date.now();
-      const brokerHistory = typeof this.poService?.getDealsHistory === 'function' ? this.poService.getDealsHistory() : [];
-      const brokerActive = typeof this.poService?.getActiveDeals === 'function' ? this.poService.getActiveDeals() : [];
+      const brokerHistory =
+        typeof this.poService?.getDealsHistory === 'function' ? this.poService.getDealsHistory() : [];
+      const brokerActive =
+        typeof this.poService?.getActiveDeals === 'function' ? this.poService.getActiveDeals() : [];
 
       for (const trade of this.trades) {
         if (!TradeLifecycleManager.isActive(trade.lifecycle)) continue;
@@ -542,6 +557,15 @@ export class AutoTraderEngine {
       this.recheckCircuitBreakerAfterConfigChange();
     }
 
+    if (isTrendFollowingProStrategy(this.config.strategyId) && !this.config.isDemo) {
+      const stage1Msg = 'المرحلة 1: استراتيجية TREND FOLLOWING PRO مخصصة لتحليل الإشارات والاختبار التاريخي فقط ويُمنع تفعيل التداول التلقائي بالمال الحقيقي عليها حالياً.';
+      this.addLog('SECURITY', 'warn', `🛡️ [Stage-1 Safety Block] ${stage1Msg}`);
+      return {
+        success: false,
+        message: stage1Msg,
+      };
+    }
+
     if (this.circuitBreakerTripped) {
       return {
         success: false,
@@ -561,12 +585,18 @@ export class AutoTraderEngine {
 
     this.addLog('SYSTEM', 'success', `🚀 تم بدء تشغيل البوت الآلي على استراتيجية '${this.config.strategyId}' (دورة تشغيل: ${this.runCycleId})`);
     this.addLog('RISK', 'info', `🛑 إدارة المخاطر المعتمدة: حد الخسارة -$${this.config.stopLoss} | هدف الربح +$${this.config.takeProfit}`);
-    this.addLog('SECURITY', 'info', `🛡️ تم تفعيل طبقات التحقق الفعلي من الحساب الحقيقي وتطابق الشموع الحقيقية`);
+    this.addLog('SECURITY', 'info', `🛡️ تم تفعيل طبقات التحقق الفعلي من الحساب الحقيقي وتطابق الشموع`);
+
+    if (this.config.strategyId === 'bookmap' && this.bookmapService) {
+      const bmAsset = this.config.asset || this.poService.getActiveAsset();
+      const bmTf = this.config.timeframe || 60;
+      void this.bookmapService.evaluateForAutoTrader(bmAsset, bmTf);
+    }
 
     this.persistState();
     this.notifyStatusChange();
 
-    return { success: true, message: 'تم تشغيل البوت الآلي بنجاح' };
+    return { success: true, message: 'تم تشغيل البوت الآلي للتداول المباشر بنجاح' };
   }
 
   public stop(): { success: boolean; message: string } {
@@ -798,7 +828,157 @@ export class AutoTraderEngine {
     stake: number = 10,
     payoutRatio: number = 0.88
   ): BacktestReport {
-    if (!candles || candles.length < 30) {
+    if (isTrendFollowingProStrategy(strategyId)) {
+      return pythonStrategyBridge.backtestSync({
+        asset: this.config.asset,
+        timeframe: this.config.timeframe,
+        candles,
+        stake,
+        payoutRatio,
+      });
+    }
+
+    if (strategyId === TURTLE_PRO_ID || strategyId.toLowerCase().includes('turtle')) {
+      const turtleEval = evaluateTurtleTradingPro(candles, this.strategyEngine?.getSettings()?.turtlePro, {
+        asset: this.config.asset,
+        timeframe: this.config.timeframe,
+        closedOnly: true,
+      });
+      const trades = turtleEval.closedTrades.map((t) => ({
+        entryTime: t.entryTime,
+        exitTime: t.exitTime,
+        action: t.action,
+        entryPrice: t.entryPrice,
+        exitPrice: t.exitPrice,
+        stake: Number(t.stake.toFixed(2)),
+        pnl: t.pnl,
+        isWin: t.isWin,
+        isDraw: t.pnl === 0,
+        reason: `[${t.system} · ${t.units}U] ${t.reason}`,
+      }));
+      const totalTrades = trades.length;
+      const winningTrades = trades.filter((t) => t.isWin).length;
+      const losingTrades = trades.filter((t) => !t.isWin && !t.isDraw).length;
+      const drawTrades = trades.filter((t) => t.isDraw).length;
+      const grossWin = trades.filter((t) => t.pnl > 0).reduce((a, t) => a + t.pnl, 0);
+      const grossLoss = trades.filter((t) => t.pnl < 0).reduce((a, t) => a + Math.abs(t.pnl), 0);
+      let runningBal = turtleEval.config.accountCapital;
+      let peakBal = runningBal;
+      let maxDdUsd = 0;
+      let maxDdPct = 0;
+      let consLoss = 0;
+      let maxConsLoss = 0;
+      for (const t of trades) {
+        runningBal += t.pnl;
+        if (runningBal > peakBal) peakBal = runningBal;
+        const dd = peakBal - runningBal;
+        const ddPct = peakBal > 0 ? (dd / peakBal) * 100 : 0;
+        if (dd > maxDdUsd) maxDdUsd = dd;
+        if (ddPct > maxDdPct) maxDdPct = ddPct;
+        if (t.isWin) consLoss = 0;
+        else if (!t.isDraw) {
+          consLoss++;
+          if (consLoss > maxConsLoss) maxConsLoss = consLoss;
+        }
+      }
+      const avgWin = winningTrades > 0 ? Number((grossWin / winningTrades).toFixed(2)) : 0;
+      const avgLoss = losingTrades > 0 ? Number((grossLoss / losingTrades).toFixed(2)) : 0;
+      return {
+        strategyId: TURTLE_PRO_ID,
+        strategyName: 'Richard Dennis Turtle Trading Pro',
+        asset: this.config.asset,
+        timeframe: this.config.timeframe,
+        totalCandles: candles.length,
+        totalTrades,
+        winningTrades,
+        losingTrades,
+        drawTrades,
+        maxConsecutiveLosses: maxConsLoss,
+        winRate: totalTrades > 0 ? Number(((winningTrades / totalTrades) * 100).toFixed(2)) : 0,
+        netProfit: Number((grossWin - grossLoss).toFixed(2)),
+        profitFactor: grossLoss > 0 ? Number((grossWin / grossLoss).toFixed(2)) : grossWin > 0 ? 99 : 0,
+        maxDrawdownPercent: Number(maxDdPct.toFixed(2)),
+        maxDrawdownUsd: Number(maxDdUsd.toFixed(2)),
+        avgWin,
+        avgLoss,
+        disclaimer: `S1 (20/10): ${turtleEval.stats.s1Trades}T WR ${turtleEval.stats.s1WinRate}% | S2 (55/20): ${turtleEval.stats.s2Trades}T WR ${turtleEval.stats.s2WinRate}%`,
+        trades,
+      } as BacktestReport;
+    }
+
+    if (
+      strategyId === PTJ_PRO_ID ||
+      strategyId.toLowerCase() === 'ptj' ||
+      strategyId.toLowerCase().includes('tudor')
+    ) {
+      const ptjEval = evaluatePtjPro(candles, this.strategyEngine?.getSettings()?.ptjPro, {
+        asset: this.config.asset,
+        timeframe: this.config.timeframe,
+        closedOnly: true,
+      });
+      const trades = ptjEval.closedTrades.map((t) => ({
+        entryTime: t.entryTime,
+        exitTime: t.exitTime,
+        action: t.action,
+        entryPrice: t.entryPrice,
+        exitPrice: t.exitPrice,
+        stake: Number(t.stake.toFixed(2)),
+        pnl: t.pnl,
+        isWin: t.isWin,
+        isDraw: t.pnl === 0,
+        reason: `[Score ${t.score} · ${t.pnlR.toFixed(2)}R] ${t.reason}`,
+      }));
+      const totalTrades = trades.length;
+      const winningTrades = trades.filter((t) => t.isWin).length;
+      const losingTrades = trades.filter((t) => !t.isWin && !t.isDraw).length;
+      const drawTrades = trades.filter((t) => t.isDraw).length;
+      const grossWin = trades.filter((t) => t.pnl > 0).reduce((a, t) => a + t.pnl, 0);
+      const grossLoss = trades.filter((t) => t.pnl < 0).reduce((a, t) => a + Math.abs(t.pnl), 0);
+      let runningBal = ptjEval.config.accountCapital;
+      let peakBal = runningBal;
+      let maxDdUsd = 0;
+      let maxDdPct = 0;
+      let consLoss = 0;
+      let maxConsLoss = 0;
+      for (const t of trades) {
+        runningBal += t.pnl;
+        if (runningBal > peakBal) peakBal = runningBal;
+        const dd = peakBal - runningBal;
+        const ddPct = peakBal > 0 ? (dd / peakBal) * 100 : 0;
+        if (dd > maxDdUsd) maxDdUsd = dd;
+        if (ddPct > maxDdPct) maxDdPct = ddPct;
+        if (t.isWin) consLoss = 0;
+        else if (!t.isDraw) {
+          consLoss++;
+          if (consLoss > maxConsLoss) maxConsLoss = consLoss;
+        }
+      }
+      const avgWin = winningTrades > 0 ? Number((grossWin / winningTrades).toFixed(2)) : 0;
+      const avgLoss = losingTrades > 0 ? Number((grossLoss / losingTrades).toFixed(2)) : 0;
+      return {
+        strategyId: PTJ_PRO_ID,
+        strategyName: 'Paul Tudor Jones PRO System',
+        asset: this.config.asset,
+        timeframe: this.config.timeframe,
+        totalCandles: candles.length,
+        totalTrades,
+        winningTrades,
+        losingTrades,
+        drawTrades,
+        maxConsecutiveLosses: maxConsLoss,
+        winRate: ptjEval.stats.winRate,
+        netProfit: ptjEval.stats.netProfitUsd,
+        profitFactor: ptjEval.stats.profitFactor,
+        maxDrawdownPercent: Number(maxDdPct.toFixed(2)),
+        maxDrawdownUsd: Number(maxDdUsd.toFixed(2)),
+        avgWin,
+        avgLoss,
+        disclaimer: `PTJ Rule Compliance Backtest | Avg ${ptjEval.stats.avgR}R | 1R:${ptjEval.stats.hits1R} 2R:${ptjEval.stats.hits2R} 3R:${ptjEval.stats.hits3R} 5R:${ptjEval.stats.hits5R}`,
+        trades,
+      } as BacktestReport;
+    }
+
+    if (!candles || candles.length < 50 || !StrategyEngine.validateCandleSeries(candles).valid) {
       return {
         strategyId,
         strategyName: strategyId,
@@ -808,6 +988,8 @@ export class AutoTraderEngine {
         totalTrades: 0,
         winningTrades: 0,
         losingTrades: 0,
+        drawTrades: 0,
+        maxConsecutiveLosses: 0,
         winRate: 0,
         netProfit: 0,
         profitFactor: 0,
@@ -815,9 +997,9 @@ export class AutoTraderEngine {
         maxDrawdownUsd: 0,
         avgWin: 0,
         avgLoss: 0,
-        disclaimer: 'تنبيه: البيانات التاريخية غير كافية لتنفيذ اختبار موثوق (يشترط 30 شمعة على الأقل).',
+        disclaimer: 'تنبيه: البيانات التاريخية غير كافية (< 50 شمعة) أو تحتوي على قيم غير صالحة لإجراء اختبار موثوق.',
         trades: [],
-      };
+      } as BacktestReport;
     }
 
     let balance = 1000.0;
@@ -826,11 +1008,16 @@ export class AutoTraderEngine {
     let maxDrawdownPct = 0;
     let grossProfit = 0;
     let grossLoss = 0;
+    let currentConsecutiveLosses = 0;
+    let maxConsecutiveLosses = 0;
 
     const tradesList: BacktestReport['trades'] = [];
-    const minLookback = 25;
+    const minLookback = 50;
 
     const minThreshold = this.config.minSignalStrength || 70;
+
+    let cachedAutoQuant: QuantSelectionDecisionLog | null = null;
+    let lastQuantRefreshBar = -999;
 
     for (let i = minLookback; i < candles.length - 1; i++) {
       const historicalSlice = candles.slice(0, i + 1);
@@ -875,16 +1062,30 @@ export class AutoTraderEngine {
           }
         }
       } else if (strategyId === 'auto' || strategyId === 'all') {
-        const qualified = effectiveSliceStrategies.filter(
-          (s) => s.dataValid && s.qualified && (s.signal === 'UP' || s.signal === 'DOWN')
-        );
-        const upC = qualified.filter((s) => s.signal === 'UP').length;
-        const downC = qualified.filter((s) => s.signal === 'DOWN').length;
-        if (!(upC >= 2 && downC >= 2)) {
-          const top = qualified
-            .filter((s) => (s.normalizedScore ?? 0) >= minThreshold)
-            .sort((a, b) => (b.normalizedScore ?? 0) - (a.normalizedScore ?? 0))[0];
-          if (top) action = top.signal === 'UP' ? 'call' : 'put';
+        if (historicalSlice.length >= 120) {
+          if (!cachedAutoQuant || i - lastQuantRefreshBar >= 10) {
+            cachedAutoQuant = QuantStrategySelector.selectBestStrategy(historicalSlice, {
+              asset: this.config.asset,
+              timeframe: this.config.timeframe,
+              persistLog: false,
+            });
+            lastQuantRefreshBar = i;
+          }
+          if (cachedAutoQuant.status === 'SELECTED' && cachedAutoQuant.selectedStrategy) {
+            const qualified = effectiveSliceStrategies.filter(
+              (s) => s.dataValid && s.qualified && (s.signal === 'UP' || s.signal === 'DOWN')
+            );
+            const upC = qualified.filter((s) => s.signal === 'UP').length;
+            const downC = qualified.filter((s) => s.signal === 'DOWN').length;
+            if (!(upC >= 2 && downC >= 2)) {
+              const winner = qualified.find(
+                (s) =>
+                  s.strategyId === cachedAutoQuant!.selectedStrategy!.strategyId &&
+                  (s.normalizedScore ?? 0) >= Math.min(minThreshold, 65)
+              );
+              if (winner) action = winner.signal === 'UP' ? 'call' : 'put';
+            }
+          }
         }
       } else if (strategyId === 'confluence') {
         const qualified = effectiveSliceStrategies.filter(
@@ -903,12 +1104,12 @@ export class AutoTraderEngine {
       } else if (strategyId === 'rsi_macd') {
         const macdStrat = StrategyEngine.matchStrategyById(effectiveSliceStrategies, 'macd');
         const rsiStrat = StrategyEngine.matchStrategyById(effectiveSliceStrategies, 'rsi_momentum');
-        const mUp = macdStrat && macdStrat.qualified && macdStrat.signal === 'UP';
-        const mDown = macdStrat && macdStrat.qualified && macdStrat.signal === 'DOWN';
-        const rUp = rsiStrat && rsiStrat.qualified && rsiStrat.signal === 'UP';
-        const rDown = rsiStrat && rsiStrat.qualified && rsiStrat.signal === 'DOWN';
-        if ((mUp || rUp) && !(mDown || rDown)) action = 'call';
-        else if ((mDown || rDown) && !(mUp || rUp)) action = 'put';
+        const mUp = Boolean(macdStrat && macdStrat.dataValid && macdStrat.qualified && macdStrat.signal === 'UP');
+        const mDown = Boolean(macdStrat && macdStrat.dataValid && macdStrat.qualified && macdStrat.signal === 'DOWN');
+        const rUp = Boolean(rsiStrat && rsiStrat.dataValid && rsiStrat.qualified && rsiStrat.signal === 'UP');
+        const rDown = Boolean(rsiStrat && rsiStrat.dataValid && rsiStrat.qualified && rsiStrat.signal === 'DOWN');
+        if (mUp && rUp) action = 'call';
+        else if (mDown && rDown) action = 'put';
       } else {
         const matched = StrategyEngine.matchStrategyById(effectiveSliceStrategies, strategyId);
         if (matched && matched.dataValid && matched.qualified && (matched.signal === 'UP' || matched.signal === 'DOWN')) {
@@ -924,8 +1125,16 @@ export class AutoTraderEngine {
         const pnl = isWin ? stake * payoutRatio : isDraw ? 0 : -stake;
 
         balance += pnl;
-        if (isWin) grossProfit += pnl;
-        else if (!isDraw) grossLoss += Math.abs(pnl);
+        if (isWin) {
+          grossProfit += pnl;
+          currentConsecutiveLosses = 0;
+        } else if (!isDraw) {
+          grossLoss += Math.abs(pnl);
+          currentConsecutiveLosses++;
+          if (currentConsecutiveLosses > maxConsecutiveLosses) {
+            maxConsecutiveLosses = currentConsecutiveLosses;
+          }
+        }
 
         if (balance > peakBalance) peakBalance = balance;
         const ddUsd = peakBalance - balance;
@@ -970,6 +1179,7 @@ export class AutoTraderEngine {
       winningTrades,
       losingTrades,
       drawTrades,
+      maxConsecutiveLosses,
       winRate,
       netProfit: Number((balance - 1000).toFixed(2)),
       profitFactor,
@@ -979,7 +1189,7 @@ export class AutoTraderEngine {
       avgLoss,
       disclaimer: 'تنبيه: نتائج الاختبار التاريخي مبنية على التقييم الخوارزمي الفعلي للشموع ولا تشكل ضماناً للأرباح المستقبلية.',
       trades: tradesList,
-    };
+    } as BacktestReport;
   }
 
   private getTargetCandles(asset: string, tf: number): Candle[] {
@@ -1115,6 +1325,12 @@ export class AutoTraderEngine {
 
     const rawStrategyId = this.config.strategyId || 'sbaa';
     const strategyId = rawStrategyId === 'sbaa_ai' || rawStrategyId === 'sbaa-ai' || rawStrategyId === 'ai' ? 'sbaa' : rawStrategyId;
+
+    if (isTrendFollowingProStrategy(strategyId) && !this.config.isDemo) {
+      this.lastExecutionBlockedReason = 'المرحلة 1: استراتيجية TREND FOLLOWING PRO محظورة من التداول التلقائي بالمال الحقيقي.';
+      this.addLog('SECURITY', 'warn', `🛡️ [Stage-1 Block] تم حظر تقييم أمر تلقائي لاستراتيجية ${strategyId} على الحساب الحقيقي.`);
+      return null;
+    }
     const currentTf = this.config.timeframe || 60;
     const targetAsset = this.config.asset || signal.asset || 'EURUSD_otc';
     const minThreshold = this.config.minSignalStrength ?? 70;
@@ -1144,6 +1360,105 @@ export class AutoTraderEngine {
       activeStrategiesList = this.strategyEngine.evaluateStrategiesOnCandles(freshCandles, targetAsset, currentTf);
     }
     const anchorCandleTimestamp = isSignalStaleOrMismatched && rawLatestCandleTs && freshCandles.length >= 15 ? rawLatestCandleTs : undefined;
+
+    // Option -1: Richard Dennis Turtle Trading Pro
+    if (strategyId === TURTLE_PRO_ID || strategyId.toLowerCase().includes('turtle')) {
+      const turtleRes = TurtleTradingProStrategy.evaluate(
+        freshCandles,
+        this.strategyEngine?.getSettings()?.turtlePro,
+        { asset: targetAsset, timeframe: currentTf }
+      );
+      if (turtleRes.dataValid && turtleRes.qualified && (turtleRes.signal === 'UP' || turtleRes.signal === 'DOWN')) {
+        const action: 'call' | 'put' = turtleRes.signal === 'UP' ? 'call' : 'put';
+        const td = turtleRes.turtleData;
+        return {
+          action,
+          reason: `Turtle Pro (${td?.activeSystem || 'S1/S2'}): ${td?.statusMessage || turtleRes.reasons[0]}`,
+          duration: currentTf,
+          strategyName: 'Richard Dennis Turtle Trading Pro',
+          candleTimestamp: anchorCandleTimestamp ?? (freshCandles.length > 0 ? freshCandles[freshCandles.length - 1].time : undefined),
+          confidence: Math.round(turtleRes.normalizedScore ?? 85),
+        };
+      }
+      this.lastExecutionBlockedReason = turtleRes.reasons?.[0] || 'بانتظار اختراق قناة دونشيان في استراتيجية Turtle Pro';
+      return null;
+    }
+
+    // Option -0.5: Paul Tudor Jones PRO System
+    if (
+      strategyId === PTJ_PRO_ID ||
+      strategyId.toLowerCase() === 'ptj' ||
+      strategyId.toLowerCase().includes('tudor')
+    ) {
+      const ptjRes = PtjProStrategy.evaluate(
+        freshCandles,
+        this.strategyEngine?.getSettings()?.ptjPro,
+        { asset: targetAsset, timeframe: currentTf }
+      );
+      if (ptjRes.dataValid && ptjRes.qualified && (ptjRes.signal === 'UP' || ptjRes.signal === 'DOWN')) {
+        const action: 'call' | 'put' = ptjRes.signal === 'UP' ? 'call' : 'put';
+        const pd = ptjRes.ptjData;
+        return {
+          action,
+          reason: `PTJ PRO (${pd?.trendState || 'TREND'} · Score ${pd?.signalScore ?? 0}/100): ${pd?.statusMessage || ptjRes.reasons[0]}`,
+          duration: currentTf,
+          strategyName: 'Paul Tudor Jones PRO System',
+          candleTimestamp: anchorCandleTimestamp ?? (freshCandles.length > 0 ? freshCandles[freshCandles.length - 1].time : undefined),
+          confidence: Math.round(ptjRes.normalizedScore ?? 75),
+        };
+      }
+      this.lastExecutionBlockedReason = ptjRes.reasons?.[0] || 'بانتظار تحقق شروط الارتداد والاتجاه في استراتيجية PTJ PRO';
+      return null;
+    }
+
+    // Option 0: Bookmap Global Forex Institutional Orderflow Confluence
+    if (strategyId === 'bookmap') {
+      if (targetAsset.toLowerCase().includes('otc')) {
+        this.lastExecutionBlockedReason = 'محظور: استراتيجية Bookmap تدعم أزواج Forex العالمية فقط وتستبعد OTC بالكامل.';
+        return null;
+      }
+      if (!this.bookmapService) {
+        this.lastExecutionBlockedReason = 'انتظار: محرك Bookmap غير متصل حالياً.';
+        return null;
+      }
+
+      const cachedEval = this.bookmapService.getCachedAutoTraderSignal(targetAsset);
+      if (!cachedEval || Date.now() - Number(cachedEval.evaluatedAt || 0) > 25_000) {
+        void this.bookmapService.evaluateForAutoTrader(targetAsset, currentTf);
+      }
+
+      if (
+        !cachedEval ||
+        !cachedEval.eligible ||
+        !cachedEval.bookSynced ||
+        (cachedEval.signal !== 'UP' && cachedEval.signal !== 'DOWN')
+      ) {
+        this.lastExecutionBlockedReason =
+          cachedEval?.reasonAr || 'انتظار: شروط السيولة ودفتر الأوامر (Level 2 Bookmap) غير مكتملة أو غير متزامنة لهذا الزوج.';
+        return null;
+      }
+
+      const conf = Number(cachedEval.confidence || 0);
+      if (conf < Math.min(minThreshold, 65)) {
+        this.lastExecutionBlockedReason = `ثقة توافق Bookmap (${conf}%) أقل من الحد الأدنى المطلوب.`;
+        return null;
+      }
+
+      const action: 'call' | 'put' = cachedEval.signal === 'UP' ? 'call' : 'put';
+      this.addLog(
+        'ORDER',
+        'info',
+        `[Bookmap Pro] إشارة ${action === 'call' ? 'صعود' : 'هبوط'} مؤكدة (${conf}%): ${cachedEval.reasonAr}`
+      );
+      return {
+        action,
+        reason: cachedEval.reasonAr || cachedEval.reasonEn,
+        duration: currentTf,
+        strategyName: 'Bookmap Global Forex Orderflow',
+        candleTimestamp: anchorCandleTimestamp,
+        confidence: conf,
+      };
+    }
 
     // Option 1: SBAA Pro Engine (Integrated 6 Pillars + 26 Quantitative Strategies Master Matrix)
     if (strategyId === 'sbaa' || strategyId.toLowerCase().includes('sbaa') || strategyId.includes('سبع')) {
@@ -1291,63 +1606,68 @@ export class AutoTraderEngine {
       return null;
     }
 
-    // Option 3: Autonomous Algorithmic Selection (Auto-Select Highest Edge Without Conflict)
+    // Option 3: Autonomous Walk-Forward Quantitative Selection Engine (zero single-candle or name/order bias)
     if (strategyId === 'auto' || strategyId === 'all') {
-      if (this.sbaaEngine) {
-        const sbaaRecord = this.sbaaEngine.evaluateMarket(
-          targetAsset,
-          currentTf,
-          freshCandles.length >= 15 ? freshCandles : undefined,
-          { readOnly: true }
-        );
-        if ((sbaaRecord.systemDecision === 'BUY' || sbaaRecord.systemDecision === 'SELL') && sbaaRecord.confluenceScore >= Math.min(80, minThreshold)) {
-          const action = sbaaRecord.systemDecision === 'BUY' ? 'call' : 'put';
-          const isBreakout = sbaaRecord.patternNameAr.includes('كسر') || sbaaRecord.patternNameAr.includes('Breakout');
-          const duration = currentTf * (isBreakout && currentTf <= 900 ? 2 : 1);
-          return {
-            action,
-            reason: `[الانتقاء التلقائي - SBAA سبع]: ${sbaaRecord.patternNameAr} (توافق ${sbaaRecord.confluenceScore}/100)`,
-            duration,
-            strategyName: 'SBAA Pro Engine (استراتيجية سبع المطورة)',
-            candleTimestamp: anchorCandleTimestamp,
-            confidence: Math.round(sbaaRecord.confluenceScore),
-          };
-        }
+      if (freshCandles.length < 120) {
+        this.lastExecutionBlockedReason = `INSUFFICIENT DATA: الانتقاء الكمي التلقائي يتطلب >= 120 شمعة مغلقة (المتاح: ${freshCandles.length}).`;
+        return null;
       }
 
       if (activeStrategiesList.length > 0) {
         const qualifiedStrats = activeStrategiesList.filter(
           (s) => s.dataValid !== false && s.qualified && (s.signal === 'UP' || s.signal === 'DOWN')
         );
-
         const upCount = qualifiedStrats.filter((s) => s.signal === 'UP').length;
         const downCount = qualifiedStrats.filter((s) => s.signal === 'DOWN').length;
         if (upCount >= 2 && downCount >= 2) {
           this.lastExecutionBlockedReason = 'تعارض اتجاهي بين الاستراتيجيات المؤهلة؛ حظر الدخول.';
           return null;
         }
-
-        const candidates = qualifiedStrats
-          .filter((s) => (s.normalizedScore ?? s.rawScore ?? 0) >= minThreshold)
-          .sort((a, b) => (b.normalizedScore ?? b.rawScore ?? 0) - (a.normalizedScore ?? a.rawScore ?? 0));
-
-        if (candidates.length > 0) {
-          const best = candidates[0];
-          const bestConf = Math.round(best.normalizedScore ?? best.rawScore ?? 0);
-          const action: 'call' | 'put' = best.signal === 'UP' ? 'call' : 'put';
-          const candleMultiplier = (signal.expiryDurationSec && signal.timeframe && signal.expiryDurationSec > signal.timeframe) ? 2 : 1;
-          const duration = currentTf * candleMultiplier;
-          return {
-            action,
-            reason: `[الانتقاء التلقائي]: استراتيجية ${best.strategyName} مؤهلة بنقاط ${bestConf}%`,
-            duration,
-            strategyName: best.strategyName,
-            candleTimestamp: anchorCandleTimestamp,
-            confidence: bestConf,
-          };
-        }
       }
-      return null;
+
+      const quantReport = QuantStrategySelector.selectBestStrategy(freshCandles, {
+        asset: targetAsset,
+        timeframe: currentTf,
+        persistLog: this.persistToDisk,
+        scopeId: this.scopeId,
+      });
+
+      if (quantReport.status !== 'SELECTED' || !quantReport.selectedStrategy) {
+        this.lastExecutionBlockedReason = quantReport.summaryReasonAr;
+        return null;
+      }
+
+      const winnerId = quantReport.selectedStrategy.strategyId;
+      const freshEval =
+        activeStrategiesList.find((s) => s.strategyId === winnerId) ||
+        (this.strategyEngine && typeof this.strategyEngine.evaluateStrategiesOnCandles === 'function'
+          ? this.strategyEngine
+              .evaluateStrategiesOnCandles(freshCandles, targetAsset, currentTf)
+              .find((s) => s.strategyId === winnerId)
+          : undefined);
+
+      if (!freshEval || freshEval.dataValid === false || !freshEval.qualified || (freshEval.signal !== 'UP' && freshEval.signal !== 'DOWN')) {
+        this.lastExecutionBlockedReason = `الاستراتيجية المختارة كمياً (${quantReport.selectedStrategy.strategyName} · ${quantReport.selectedStrategy.quantScore}/100) في وضع انتظار WAIT على الشمعة المغلقة الحالية.`;
+        return null;
+      }
+
+      const bestConf = Math.round(freshEval.normalizedScore ?? freshEval.rawScore ?? 0);
+      if (bestConf < Math.min(minThreshold, 65)) {
+        this.lastExecutionBlockedReason = `ثقة الشمعة الحالية للاستراتيجية المختارة كمياً (${bestConf}%) أقل من الحد الأدنى المطلوب.`;
+        return null;
+      }
+
+      const action: 'call' | 'put' = freshEval.signal === 'UP' ? 'call' : 'put';
+      const candleMultiplier = (signal.expiryDurationSec && signal.timeframe && signal.expiryDurationSec > signal.timeframe) ? 2 : 1;
+      const duration = currentTf * candleMultiplier;
+      return {
+        action,
+        reason: `[الانتقاء الكمي Walk-Forward]: ${quantReport.selectedStrategy.strategyName} (Quant ${quantReport.selectedStrategy.quantScore}/100 · OOS +${quantReport.selectedStrategy.oosExpectancyR}R · ${quantReport.marketRegime.labelAr})`,
+        duration,
+        strategyName: freshEval.strategyName,
+        candleTimestamp: anchorCandleTimestamp ?? freshCandles[freshCandles.length - 1].time,
+        confidence: bestConf,
+      };
     }
 
     // Option 4: Specific Selected Quantitative Strategy (all 26 modular strategies + rsi_macd)
@@ -1363,14 +1683,15 @@ export class AutoTraderEngine {
         const duration = currentTf * candleMultiplier;
         const macdScore = macd ? (macd.normalizedScore ?? macd.rawScore ?? macd.score ?? 0) : 0;
         const rsiScore = rsi ? (rsi.normalizedScore ?? rsi.rawScore ?? rsi.score ?? 0) : 0;
-        const combinedConf = Math.round(Math.max(Math.abs(macdScore), Math.abs(rsiScore)));
+        const combinedConf = Math.round(((Math.abs(macdScore) + Math.abs(rsiScore)) / 2) || Math.max(Math.abs(macdScore), Math.abs(rsiScore)));
 
-        if ((macdUp || rsiUp) && !(macdDown || rsiDown)) {
-          return { action: 'call', reason: 'إشارة صعود مؤكدة من استراتيجية RSI + MACD', duration, strategyName: 'RSI + MACD', candleTimestamp: anchorCandleTimestamp, confidence: combinedConf };
+        if (macdUp && rsiUp) {
+          return { action: 'call', reason: 'إشارة صعود مؤكدة بتوافق RSI + MACD معاً', duration, strategyName: 'RSI + MACD', candleTimestamp: anchorCandleTimestamp, confidence: combinedConf };
         }
-        if ((macdDown || rsiDown) && !(macdUp || rsiUp)) {
-          return { action: 'put', reason: 'إشارة هبوط مؤكدة من استراتيجية RSI + MACD', duration, strategyName: 'RSI + MACD', candleTimestamp: anchorCandleTimestamp, confidence: combinedConf };
+        if (macdDown && rsiDown) {
+          return { action: 'put', reason: 'إشارة هبوط مؤكدة بتوافق RSI + MACD معاً', duration, strategyName: 'RSI + MACD', candleTimestamp: anchorCandleTimestamp, confidence: combinedConf };
         }
+        this.lastExecutionBlockedReason = 'تتطلب استراتيجية RSI + MACD اتفاق المؤشرين معاً في نفس الاتجاه.';
         return null;
       }
 
@@ -1433,6 +1754,14 @@ export class AutoTraderEngine {
     const tradeId = `at_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
     try {
+      // Stage-1 Safety Guard: Block real-money auto execution for trend_following_pro
+      if (isTrendFollowingProStrategy(this.config.strategyId) && !this.config.isDemo) {
+        this.processedOrderTokens.delete(idempotencyKey);
+        this.lastExecutionBlockedReason = 'المرحلة 1: استراتيجية TREND FOLLOWING PRO محظورة من التنفيذ الآلي بالمال الحقيقي.';
+        this.addLog('SECURITY', 'error', '🛡️ [Stage-1 Execution Guard] حظر قاطع لتنفيذ صفقة حقيقية على استراتيجية TREND FOLLOWING PRO.');
+        return;
+      }
+
       // 1. Strict Pre-Flight Verification BEFORE creating any CREATED trade record or sleeping
       const candleCountPre = this.getExactTimeframeCandleCount(targetAsset, tf);
       if (candleCountPre < 15) {
@@ -1453,8 +1782,8 @@ export class AutoTraderEngine {
       const authReady = (this.poService as any).authVerified === true || diag?.subsystems?.auth === 'success';
       if (!wsReady || !authReady) {
         this.processedOrderTokens.delete(idempotencyKey);
-        this.lastExecutionBlockedReason = 'تعذر إرسال الصفقة: الحساب الحقيقي غير متصل أو غير موثق مع خادم Pocket Option.';
-        this.addLog('SECURITY', 'warn', `⚠️ تم إلغاء الصفقة قبل الإنشاء: منصة التداول الحقيقي غير متصلة أو بانتظار توثيق الجلسة.`);
+        this.lastExecutionBlockedReason = 'يرجى ربط حساب SSD الخاص بك أولًا؛ الحساب غير متصل أو غير موثق.';
+        this.addLog('SECURITY', 'warn', `⚠️ تم إلغاء الصفقة قبل الإنشاء: حساب SSD الخاص بك غير متصل أو بانتظار توثيق الجلسة.`);
         return;
       }
 
@@ -1487,7 +1816,7 @@ export class AutoTraderEngine {
       }
 
       // Step A: Instantiate Trade Record in 'CREATED' state only after all pre-flight gates pass
-      this.addLog('ORDER', 'info', `[CREATED] إنشاء سجل الصفقة الحقيقية (${tradeId}) بناء على إشارة: ${reason}`);
+      this.addLog('ORDER', 'info', `[CREATED] إنشاء سجل الصفقة المباشرة (${tradeId}) بناء على إشارة: ${reason}`);
       const tradeRecord: AutoTraderTradeRecord = {
         id: tradeId,
         runCycleId: this.runCycleId,
@@ -1514,8 +1843,14 @@ export class AutoTraderEngine {
       // Step B: Transition to 'PENDING' during human hesitation and pre-click checks
       this.transitionTradeState(tradeId, 'PENDING');
 
-      // Human Hesitation Delay (1.5 to 3.5 seconds)
-      const hesitationSec = Number((1.5 + Math.random() * 2.0).toFixed(2));
+      // Adaptive hesitation delay scaled cleanly for short vs standard timeframes
+      const hesitationRaw =
+        tf <= 15
+          ? 0.15 + Math.random() * 0.2
+          : tf <= 30
+          ? 0.35 + Math.random() * 0.35
+          : 1.5 + Math.random() * 2.0;
+      const hesitationSec = Number(hesitationRaw.toFixed(2));
       this.addLog('HESITATION', 'info', `⏱️ انتظار التأكيد الفعلي (${hesitationSec}s) قبل إرسال الأمر للمنصة...`);
 
       await new Promise((resolve) => setTimeout(resolve, hesitationSec * 1000));
@@ -1544,10 +1879,10 @@ export class AutoTraderEngine {
         return;
       }
 
-      // Step C: Transition to 'SUBMITTED' right before dispatching real order over WebSocket
+      // Step C: Transition to 'SUBMITTED' right before dispatching live order to Pocket Option
       this.lastTradeSignalTime = Date.now();
       this.transitionTradeState(tradeId, 'SUBMITTED');
-      this.addLog('ORDER', 'info', `[SUBMITTED] إرسال أمر الصفقة الفعلي إلى خادم Pocket Option: ${action.toUpperCase()} على ${targetAsset} بمبلغ $${finalAmount} لمدة ${targetTime}s`);
+      this.addLog('ORDER', 'info', `[SUBMITTED] إرسال صفقة مباشرة إلى Pocket Option: ${action.toUpperCase()} على ${targetAsset} بمبلغ $${finalAmount} لمدة ${targetTime}s`);
 
       const result = await this.poService.openDeal({
         asset: targetAsset,

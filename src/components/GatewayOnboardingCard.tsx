@@ -55,16 +55,20 @@ export const GatewayOnboardingCard: React.FC<GatewayOnboardingCardProps> = ({
   onDisconnectAccount,
   onEnterTerminal,
   configuredSession = '',
+  configuredIsDemo = false,
   configuredUid,
   isReconnecting = false,
   forceHighlight = false,
   onClearHighlight,
 }) => {
-  const { t, tTerm, tDynamic, isRTL } = useLanguage();
-  // 1. Local state for form (Locked to REAL Live Account only)
-  const mode: 'REAL' = 'REAL';
+  const { t, tDynamic, isRTL } = useLanguage();
+  const sanitizeNumericUid = (val: string | number | null | undefined): string => {
+    const s = String(val ?? '').trim();
+    return /^\d+$/.test(s) && Number(s) > 0 ? s : '';
+  };
+
   const [sessionToken, setSessionToken] = useState<string>(configuredSession || '');
-  const [uid, setUid] = useState<string>(configuredUid ? String(configuredUid) : '');
+  const [uid, setUid] = useState<string>(sanitizeNumericUid(configuredUid));
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [targetEndpoint, setTargetEndpoint] = useState<string>(
     diagnostics?.endpoint && diagnostics.endpoint.startsWith('wss://') && !diagnostics.endpoint.includes('demo-api-')
@@ -95,12 +99,13 @@ export const GatewayOnboardingCard: React.FC<GatewayOnboardingCardProps> = ({
   }, [configuredSession]);
 
   useEffect(() => {
-    setUid(configuredUid ? String(configuredUid) : '');
+    const clean = sanitizeNumericUid(configuredUid);
+    if (clean) setUid(clean);
   }, [configuredUid]);
 
   useEffect(() => {
     setSessionToken(configuredSession || '');
-    setUid(configuredUid ? String(configuredUid) : '');
+    setUid(sanitizeNumericUid(configuredUid));
     setConnectError(null);
   }, [firebaseUser?.uid]);
 
@@ -169,21 +174,19 @@ export const GatewayOnboardingCard: React.FC<GatewayOnboardingCardProps> = ({
 
   const parsedPreview = useMemo(() => {
     const parsed = parsePocketOptionTokenInput(sessionToken, uid);
-    const isMismatch = Boolean(parsed.payloadDetectedMode && parsed.payloadDetectedMode !== mode);
 
     return {
       cleanSession: parsed.cleanSession,
       detectedUid: parsed.detectedUid,
       detectedPlatform: parsed.detectedPlatform,
-      payloadDetectedMode: parsed.payloadDetectedMode,
-      detectedMode: parsed.payloadDetectedMode || mode,
-      isMismatch,
+      detectedMode: 'REAL' as const,
       format: parsed.formatLabel,
+      formatCode: parsed.formatCode,
       maskedSession: parsed.maskedSession,
       isValid: parsed.isValid,
       errorReason: parsed.errorReason,
     };
-  }, [sessionToken, uid, mode]);
+  }, [sessionToken, uid]);
 
   const handleSessionChange = (val: string) => {
     setSessionToken(val);
@@ -204,11 +207,6 @@ export const GatewayOnboardingCard: React.FC<GatewayOnboardingCardProps> = ({
       return;
     }
 
-    if (parsedPreview.payloadDetectedMode === 'DEMO') {
-      setConnectError('تم إيقاف الحساب التجريبي (DEMO). يرجى استخدام جلسة الحساب الحقيقي فقط (isDemo=0).');
-      return;
-    }
-
     if (
       isSubmitting ||
       poSession.connectionState === 'PO_CONNECTION_CONNECTING' ||
@@ -218,7 +216,9 @@ export const GatewayOnboardingCard: React.FC<GatewayOnboardingCardProps> = ({
     }
 
     const isDemoBool = false;
-    const parsedUidNum = uid ? parseInt(uid, 10) : parsedPreview.detectedUid || undefined;
+    const cleanUidStr = sanitizeNumericUid(uid);
+    const parsedUidNum = cleanUidStr ? parseInt(cleanUidStr, 10) : parsedPreview.detectedUid || undefined;
+    const outboundToken = sessionToken.trim() || parsedPreview.cleanSession;
 
     setIsSubmitting(true);
     setActiveStep(2);
@@ -239,7 +239,7 @@ export const GatewayOnboardingCard: React.FC<GatewayOnboardingCardProps> = ({
 
       if (onConnectAccount) {
         const out = await onConnectAccount({
-          sessionToken: parsedPreview.cleanSession,
+          sessionToken: outboundToken,
           isDemo: isDemoBool,
           uid: parsedUidNum,
           endpoint: targetEndpoint,
@@ -251,7 +251,7 @@ export const GatewayOnboardingCard: React.FC<GatewayOnboardingCardProps> = ({
         };
       } else {
         const out = await pocketOptionConnectionService.connect({
-          sessionToken: parsedPreview.cleanSession,
+          sessionToken: outboundToken,
           isDemo: isDemoBool,
           uid: parsedUidNum,
           endpoint: targetEndpoint,
@@ -334,7 +334,7 @@ export const GatewayOnboardingCard: React.FC<GatewayOnboardingCardProps> = ({
       </div>
 
       {/* Step Indicator */}
-      <div className="grid grid-cols-3 gap-2 text-center text-[10px] font-sans">
+      <div className="grid grid-cols-3 gap-2 text-center text-[10px] font-sans" dir="ltr">
         <div
           className={`py-1.5 px-2 rounded-lg border transition-colors ${
             activeStep === 1
@@ -394,19 +394,19 @@ export const GatewayOnboardingCard: React.FC<GatewayOnboardingCardProps> = ({
         <div className="p-4 rounded-xl sabaa-well border-emerald-500/35 space-y-3.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-lg bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center text-emerald-400 shrink-0">
+              <div className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border bg-amber-500/15 border-amber-500/35 text-amber-400">
                 <ShieldCheck className="w-5 h-5" />
               </div>
               <div>
-                <span className="font-black text-xs uppercase tracking-wide text-emerald-300">
-                  {tDynamic('حساب حقيقي مباشر موثق ومحمي (REAL LIVE)')}
+                <span className="font-black text-xs uppercase tracking-wide text-amber-300">
+                  {tDynamic('حساب حقيقي موثق ومعزول (REAL ACCOUNT)')}
                 </span>
                 <div className="text-[10px] text-slate-400 mt-0.5">
-                  {tDynamic('متصل بسيرفر Pocket Option الحقيقي وتتداول بأموالك الحقيقية')}
+                  {tDynamic('متصل بجلستك الخاصة على Pocket Option برصيدك الفعلي المباشر')}
                 </div>
               </div>
             </div>
-            <span className="px-2 py-0.5 rounded font-mono text-[10px] font-black border bg-emerald-500/15 text-emerald-300 border-emerald-500/35 shrink-0">
+            <span className="px-2 py-0.5 rounded font-mono text-[10px] font-black border shrink-0 bg-amber-500/15 text-amber-300 border-amber-500/35">
               REAL
             </span>
           </div>
@@ -520,69 +520,45 @@ export const GatewayOnboardingCard: React.FC<GatewayOnboardingCardProps> = ({
             </div>
           </div>
 
-          {sessionToken && parsedPreview.payloadDetectedMode && (
-            <div
-              className={`p-3 rounded-xl border flex items-center justify-between transition-all ${
-                parsedPreview.payloadDetectedMode === 'REAL'
-                  ? 'bg-emerald-950/50 border-emerald-500/50 text-emerald-200'
-                  : 'bg-rose-950/50 border-rose-500/50 text-rose-200'
-              }`}
-            >
+          {sessionToken && parsedPreview.isValid && (
+            <div className="p-3 rounded-xl border flex items-center justify-between transition-all bg-amber-950/40 border-amber-500/45 text-amber-200">
               <div className="flex items-center gap-2.5">
-                <div
-                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border ${
-                    parsedPreview.payloadDetectedMode === 'REAL'
-                      ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-400'
-                      : 'bg-rose-500/15 border-rose-500/35 text-rose-400'
-                  }`}
-                >
-                  {parsedPreview.payloadDetectedMode === 'REAL' ? (
-                    <ShieldCheck className="w-4 h-4" />
-                  ) : (
-                    <ShieldAlert className="w-4 h-4" />
-                  )}
+                <div className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border bg-amber-500/15 border-amber-500/35 text-amber-400">
+                  <ShieldCheck className="w-4 h-4" />
                 </div>
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-xs font-black tracking-wide">
-                      {parsedPreview.payloadDetectedMode === 'REAL'
-                        ? tDynamic('تم التعرف: حساب حقيقي مباشر (REAL LIVE)')
-                        : tDynamic('تم رفض الجلسة: حساب تجريبي غير مدعوم (isDemo = 1)')}
+                      {tDynamic('تم التعرف على حزمة SSD صالحة — سيتم تشغيلها على الحساب الحقيقي المعزول')}
                     </span>
-                    <span
-                      className={`text-[10px] font-mono px-1.5 py-0.5 rounded font-bold border ${
-                        parsedPreview.payloadDetectedMode === 'REAL'
-                          ? 'bg-emerald-500/25 text-emerald-300 border-emerald-500/40'
-                          : 'bg-rose-500/25 text-rose-300 border-rose-500/40'
-                      }`}
-                    >
-                      {parsedPreview.payloadDetectedMode === 'REAL' ? 'isDemo = 0' : 'isDemo = 1'}
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded font-bold border bg-amber-500/20 text-amber-300 border-amber-500/40">
+                      REAL LIVE
                     </span>
                   </div>
                   <p className="text-[11px] opacity-80 mt-0.5 font-sans leading-relaxed">
-                    {parsedPreview.payloadDetectedMode === 'REAL'
-                      ? tDynamic('تم فحص الـ SSD بنجاح: تم التعرف على جلسة تداول بأموال حقيقية على منصة Pocket Option.')
-                      : tDynamic('تم إيقاف الحساب التجريبي؛ يرجى لصق جلسة الحساب الحقيقي (isDemo=0).')}
+                    {tDynamic('يتم عزل جلستك ورصيدك الفعلي وصفقاتك بالكامل لحسابك الشخصي فقط دون أي أرصدة وهمية.')}
                   </p>
                 </div>
               </div>
             </div>
           )}
 
-          {/* Real Account Lock Indicator */}
-          <div className="p-3 rounded-xl sabaa-well border-emerald-500/30 text-emerald-200 flex items-center justify-between">
+          {/* Active Account Mode (REAL LIVE Only) */}
+          <div className="p-3 rounded-xl sabaa-well border-white/10 flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-emerald-400" />
+              <ShieldCheck className="w-4 h-4 text-amber-400" />
               <div>
-                <div className="text-xs font-black uppercase tracking-wide">
-                  {tTerm('Real Account')} (REAL LIVE)
+                <div className="text-xs font-black uppercase tracking-wide text-slate-100">
+                  {tDynamic('الحساب الحقيقي (REAL LIVE)')}
                 </div>
                 <div className="text-[10px] text-slate-400 font-sans">
-                  {tDynamic('اتصال مباشر بالحساب الحقيقي فقط (isDemo = 0)')}
+                  {tDynamic('اتصال خاص ومستقل بحسابك على Pocket Option برصيدك الفعلي')}
                 </div>
               </div>
             </div>
-            <span className="text-[10px] font-mono font-bold text-emerald-400">isDemo=0</span>
+            <span className="px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold bg-amber-500/20 text-amber-300 border border-amber-500/45">
+              REAL LIVE
+            </span>
           </div>
 
           {/* UID Field */}
@@ -604,22 +580,30 @@ export const GatewayOnboardingCard: React.FC<GatewayOnboardingCardProps> = ({
             <div className="relative">
               <input
                 id="input-gateway-uid"
-                type="number"
+                type="text"
+                inputMode="numeric"
                 dir="ltr"
                 value={uid}
                 onChange={(e) => {
-                  setUid(e.target.value);
+                  setUid(e.target.value.replace(/[^\d]/g, ''));
                   setConnectError(null);
                 }}
                 placeholder={
                   parsedPreview.detectedUid
                     ? String(parsedPreview.detectedUid)
-                    : tDynamic('مثال: 12345678 (أو اتركه فارغاً للاكتشاف التلقائي)')
+                    : tDynamic('مثال: 98148605 (مطلوب مع الصيغة المختصرة a:4:{...})')
                 }
                 className="w-full py-2 px-3 pl-8 rounded-xl sabaa-well focus:border-amber-400/60 focus:ring-amber-400/25 text-xs font-mono text-left text-slate-100 placeholder-slate-600 focus:outline-none focus:ring-1"
               />
               <User className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
             </div>
+            {sessionToken.trim() && parsedPreview.formatCode === 'PHP_SERIALIZED_SSD' && !sanitizeNumericUid(uid) && !parsedPreview.detectedUid && (
+              <p className="text-[11px] text-amber-300/90 leading-relaxed pt-1">
+                {isRTL
+                  ? 'تنبيه: الصيغة المختصرة (a:4:{...}) لا تحتوي على UID — أدخل رقم UID أعلاه أو الصق الحزمة الكاملة 42["auth",{...}] لضمان المصادقة.'
+                  : 'Note: Raw a:4:{...} token lacks UID. Enter your numeric UID above or paste the full 42["auth",{...}] frame.'}
+              </p>
+            )}
           </div>
 
           {/* Live Token Breakdown */}

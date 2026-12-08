@@ -32,8 +32,25 @@ export class MarketStructureStrategy {
     }
 
     const structure = TrendAnalysisEngine.detectMarketStructure(candles, config.swingLookback);
+    const curr = candles[candles.length - 1];
+    const isBullCandle = curr.close > curr.open;
+    const isBearCandle = curr.close < curr.open;
 
-    if (structure.state === 'BULLISH_STRUCTURE') {
+    const bullOk = structure.state === 'BULLISH_STRUCTURE' && isBullCandle;
+    const bearOk = structure.state === 'BEARISH_STRUCTURE' && isBearCandle;
+
+    const bullishConditions = [
+      { id: 'ms_hh_hl', name: 'Higher Highs & Higher Lows Structure', satisfied: structure.state === 'BULLISH_STRUCTURE', weight: 65, isMandatory: true },
+      { id: 'ms_bull_candle', name: 'Bullish Structural Continuation Candle', satisfied: isBullCandle, weight: 35, isMandatory: true },
+    ];
+    const bearishConditions = [
+      { id: 'ms_lh_ll', name: 'Lower Highs & Lower Lows Structure', satisfied: structure.state === 'BEARISH_STRUCTURE', weight: 65, isMandatory: true },
+      { id: 'ms_bear_candle', name: 'Bearish Structural Continuation Candle', satisfied: isBearCandle, weight: 35, isMandatory: true },
+    ];
+    const bullishScore = bullishConditions.reduce((a, c) => a + (c.satisfied ? c.weight : 0), 0);
+    const bearishScore = bearishConditions.reduce((a, c) => a + (c.satisfied ? c.weight : 0), 0);
+
+    if (bullOk) {
       return {
         strategyId: 'market_structure',
         strategyName: 'Market Structure',
@@ -46,10 +63,15 @@ export class MarketStructureStrategy {
         ],
         candleTimestamp,
         dataValid: true,
+        bullishScore,
+        bearishScore,
+        percentage: bullishScore,
+        direction: 'BULLISH',
+        conditions: bullishConditions,
       };
     }
 
-    if (structure.state === 'BEARISH_STRUCTURE') {
+    if (bearOk) {
       return {
         strategyId: 'market_structure',
         strategyName: 'Market Structure',
@@ -62,6 +84,11 @@ export class MarketStructureStrategy {
         ],
         candleTimestamp,
         dataValid: true,
+        bullishScore,
+        bearishScore,
+        percentage: bearishScore,
+        direction: 'BEARISH',
+        conditions: bearishConditions,
       };
     }
 
@@ -72,11 +99,16 @@ export class MarketStructureStrategy {
       score: 0,
       weight: config.weight,
       reasons: [
-        'Market structure neutral or transitioning (mixed swing highs/lows)',
+        'Market structure neutral or awaiting aligned candle confirmation',
         structure.details,
       ],
       candleTimestamp,
       dataValid: true,
+      bullishScore,
+      bearishScore,
+      percentage: Math.max(bullishScore, bearishScore),
+      direction: 'NEUTRAL',
+      conditions: bullishScore >= bearishScore ? bullishConditions : bearishConditions,
     };
   }
 }

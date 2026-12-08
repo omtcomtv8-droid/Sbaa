@@ -1,3 +1,7 @@
+import type { TurtleTradingProConfig, TurtleTradingProData } from '../src/utils/turtleProEngine';
+import type { PtjProConfig, PtjProData } from '../src/utils/ptjProEngine';
+export type { TurtleTradingProConfig, TurtleTradingProData, PtjProConfig, PtjProData };
+
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error';
 
 export type AccountStatus =
@@ -61,6 +65,7 @@ export interface AccountInfo {
   balanceStatus: BalanceStatus;
   currency: string;
   isDemo: boolean;
+  accountMode?: AccountMode;
   uid?: string | number | null;
   uidMasked: string | null;
   lastUpdated: number | null;
@@ -210,6 +215,7 @@ export type SignalType = 'UP' | 'DOWN' | 'WAIT';
 export type StrategyCalculationStatus =
   | 'READY'
   | 'INSUFFICIENT_DATA'
+  | 'INVALID_MARKET_DATA'
   | 'CALCULATING'
   | 'WAITING_FOR_DATA'
   | 'STALE'
@@ -394,9 +400,17 @@ export interface StrategyResult {
   connectionId?: string | null;
   generation?: number;
   enabled?: boolean;
+  engine?: 'python' | 'ts';
+  trendState?: string;
+  htfState?: string;
+  signalQuality?: number | null;
+  metConditions?: string[];
+  unmetConditions?: string[];
   gannData?: GannAnalysisData;
   elliottData?: ElliottWaveData;
   darvasData?: DarvasBoxData;
+  turtleData?: TurtleTradingProData;
+  ptjData?: PtjProData;
 }
 
 export interface SignalDecision {
@@ -558,6 +572,8 @@ export interface Signal {
   gannData?: GannAnalysisData;
   elliottData?: ElliottWaveData;
   darvasData?: DarvasBoxData;
+  turtleData?: TurtleTradingProData;
+  ptjData?: PtjProData;
 }
 
 export interface PerformanceMetrics {
@@ -882,6 +898,8 @@ export interface StrategySettings {
   gannPriceTime?: GannPriceTimeConfig;
   elliottWave?: ElliottWaveConfig;
   darvasBox?: DarvasBoxConfig;
+  turtlePro?: TurtleTradingProConfig;
+  ptjPro?: PtjProConfig;
   [key: string]: any;
 }
 

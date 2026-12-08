@@ -30,7 +30,7 @@ export interface ImmutableAuthSnapshot {
  * 4. Mode-based balance and credential encapsulation.
  */
 export class PocketOptionAccountManager {
-  private activeMode: AccountMode = 'DEMO';
+  private activeMode: AccountMode = 'REAL';
   private sessionGeneration: number = 1;
 
   private contexts: Record<AccountMode, AccountContextState> = {
@@ -78,7 +78,7 @@ export class PocketOptionAccountManager {
     },
   };
 
-  constructor(initialMode: AccountMode = 'DEMO') {
+  constructor(initialMode: AccountMode = 'REAL') {
     this.activeMode = initialMode;
     this.sessionGeneration = 1;
   }
@@ -400,6 +400,7 @@ export class PocketOptionAccountManager {
       balanceStatus: ctx.balanceStatus,
       currency: ctx.currency,
       isDemo: ctx.mode === 'DEMO',
+      accountMode: ctx.mode,
       uidMasked,
       lastUpdated: ctx.lastKnownBalanceTimestamp,
       connectionId: ctx.connectionId,

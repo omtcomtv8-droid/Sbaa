@@ -69,10 +69,13 @@ export function parsePocketOptionTokenInput(
   }
 
   let detectedUid: number | null = null;
-  if (explicitUid !== undefined && explicitUid !== null && String(explicitUid).trim() !== '') {
-    const parsedExplicit = parseInt(String(explicitUid).trim(), 10);
-    if (!isNaN(parsedExplicit) && parsedExplicit > 0) {
-      detectedUid = parsedExplicit;
+  if (explicitUid !== undefined && explicitUid !== null) {
+    const trimmedExplicit = String(explicitUid).trim();
+    if (/^\d+$/.test(trimmedExplicit)) {
+      const parsedExplicit = parseInt(trimmedExplicit, 10);
+      if (!isNaN(parsedExplicit) && parsedExplicit > 0) {
+        detectedUid = parsedExplicit;
+      }
     }
   }
 

@@ -15,6 +15,7 @@ import {
 import { SbaaPatternDetector } from './SbaaPatternDetector';
 import { SbaaScoringEngine } from './SbaaScoringEngine';
 import { SbaaRiskGuardian } from './SbaaRiskGuardian';
+import { QuantStrategySelector, QuantSelectionDecisionLog } from './QuantStrategySelector';
 import { calculateEMA, calculateRSI } from '../indicators';
 import { StrategyEngine } from '../StrategyEngine';
 import { EmaTrendStrategy } from '../strategies/EmaTrendStrategy';
@@ -93,12 +94,14 @@ export class SbaaStrategyEngine {
 
   // Active tracking
   private activeDemoTrades = new Map<string, SbaaDetectionLogRecord>();
-  private recentExecutedSignals: Array<{ patternType: string; timestamp: number; candleIndex: number }> = [];
+  private recentExecutedSignals: Array<{ patternType: string; timestamp: number; candleIndex: number; candleTimestamp?: number }> = [];
   private lastAnalysisTimestamp = Date.now();
   private latestStatusCache: Partial<SbaaEngineStatus> = {};
 
   private logFilePath: string;
   private stateFilePath: string;
+  private scopeId?: string;
+  private lastQuantReport: QuantSelectionDecisionLog | null = null;
 
   constructor(
     private candleBuilder: CandleBuilder,
@@ -109,6 +112,7 @@ export class SbaaStrategyEngine {
   ) {
     this.riskGuardian = new SbaaRiskGuardian(this.config);
     this.onBroadcast = onBroadcast;
+    this.scopeId = scopeId;
     const paths = resolveSbaaPaths(scopeId);
     this.logFilePath = paths.logFilePath;
     this.stateFilePath = paths.stateFilePath;
@@ -251,7 +255,20 @@ export class SbaaStrategyEngine {
         ? this.candleBuilder.getClosedCandles(asset, timeframe)
         : this.candleBuilder.getCandles(asset, timeframe);
 
-    if (candles.length < 15) {
+    const hasInvalidCandle = candles.some(
+      (c) =>
+        !c ||
+        !Number.isFinite(c.open) ||
+        !Number.isFinite(c.high) ||
+        !Number.isFinite(c.low) ||
+        !Number.isFinite(c.close) ||
+        c.open <= 0 ||
+        c.high < Math.max(c.open, c.close) - 1e-8 ||
+        c.low > Math.min(c.open, c.close) + 1e-8 ||
+        c.high < c.low - 1e-8
+    );
+
+    if (candles.length < 15 || hasInvalidCandle) {
       this.state = 'NO_TRADE';
       const logRecord: SbaaDetectionLogRecord = {
         id: `sbaa_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -301,7 +318,7 @@ export class SbaaStrategyEngine {
       RsiMomentumStrategy.evaluate(candles, { enabled: true, period: 14, overbought: 70, oversold: 30, weight: 1.0 }),
       MacdStrategy.evaluate(candles, { enabled: true, fastPeriod: 12, slowPeriod: 26, signalPeriod: 9, weight: 1.0 }),
       BollingerBounceStrategy.evaluate(candles, { enabled: true, period: 20, stdDev: 2, weight: 1.0 }),
-      CandlestickPatternStrategy.evaluate(candles, { enabled: true, minPatternStrength: 1, requireTrendAlignment: false, weight: 1.0 }),
+      CandlestickPatternStrategy.evaluate(candles, { enabled: true, minPatternStrength: 2, requireTrendAlignment: false, weight: 1.0 }),
       SupportResistanceStrategy.evaluate(candles, { enabled: true, lookback: 40, clusterTolerancePercent: 0.08, weight: 1.0 }),
       BreakoutStrategy.evaluate(candles, { enabled: true, lookback: 20, atrFilterMultiplier: 1.1, weight: 1.0 }),
       MarketStructureStrategy.evaluate(candles, { enabled: true, swingLookback: 2, weight: 1.0 }),
@@ -347,26 +364,73 @@ export class SbaaStrategyEngine {
     const upStrats = qualifiedStrats.filter((s) => s.signal === 'UP');
     const downStrats = qualifiedStrats.filter((s) => s.signal === 'DOWN');
 
-    // If no strict candlestick pattern was detected, synthesize pattern from the best qualified integrated strategy
-    if (!pattern && qualifiedStrats.length > 0) {
-      const topStrat = qualifiedStrats.slice().sort(
-        (a, b) => (b.normalizedScore ?? b.rawScore ?? 0) - (a.normalizedScore ?? a.rawScore ?? 0)
-      )[0];
+    // Run Causal Walk-Forward Quantitative Selector across strategies
+    const quantReport = QuantStrategySelector.selectBestStrategy(candles, {
+      asset,
+      timeframe,
+      persistLog: !isReadOnly && candles.length >= 120,
+      scopeId: this.scopeId,
+    });
+    if (!isReadOnly) {
+      this.lastQuantReport = quantReport;
+    }
 
-      if (topStrat && !(upStrats.length >= 2 && downStrats.length >= 2)) {
-        const dir = topStrat.signal === 'UP' ? 'BUY' : 'SELL';
-        pattern = {
-          type: (topStrat.strategyId.toUpperCase().replace(/[^A-Z0-9_]/g, '_')) as any,
-          nameAr: `استراتيجية سبع المدمجة (${topStrat.strategyName})`,
-          nameEn: `SBAA Integrated (${topStrat.strategyName})`,
-          direction: dir,
-          confidence: (topStrat.normalizedScore ?? 75) / 100,
-          candleIndex: candles.length - 1,
-          triggerPrice: candles[candles.length - 1].close,
-          descriptionAr: `تأكيد نموذج واستراتيجية ${topStrat.strategyName} بقوة ${topStrat.normalizedScore ?? 75}% داخل محرك سبع`,
-          descriptionEn: `Signal from integrated ${topStrat.strategyName} within SBAA`,
-          isConfirmed: true,
-        };
+    // If no strict candlestick pattern was detected, synthesize pattern ONLY when >= 2 qualified strategies agree
+    // AND when sufficient history exists (>= 120 bars), require QuantStrategySelector validation (never pick weak losers)
+    if (!pattern && qualifiedStrats.length >= 2) {
+      const quantAllowsFallback = candles.length < 120 || quantReport.status === 'SELECTED';
+      const agreedDir =
+        !quantAllowsFallback
+          ? null
+          : upStrats.length >= 2 && downStrats.length === 0
+          ? 'BUY'
+          : downStrats.length >= 2 && upStrats.length === 0
+          ? 'SELL'
+          : upStrats.length >= 3 && downStrats.length <= 1
+          ? 'BUY'
+          : downStrats.length >= 3 && upStrats.length <= 1
+          ? 'SELL'
+          : null;
+
+      if (agreedDir) {
+        const quantById = new Map(quantReport.evaluatedStrategies.map((q) => [q.strategyId, q]));
+        const alignedStrats = (agreedDir === 'BUY' ? upStrats : downStrats)
+          .slice()
+          .sort((a, b) => {
+            if (quantReport.status === 'SELECTED') {
+              const qa = quantById.get(a.strategyId);
+              const qb = quantById.get(b.strategyId);
+              const ea = qa?.eligible ? 1 : 0;
+              const eb = qb?.eligible ? 1 : 0;
+              if (eb !== ea) return eb - ea;
+              if ((qb?.quantScore ?? -1) !== (qa?.quantScore ?? -1)) {
+                return (qb?.quantScore ?? -1) - (qa?.quantScore ?? -1);
+              }
+            }
+            return (b.normalizedScore ?? b.rawScore ?? 0) - (a.normalizedScore ?? a.rawScore ?? 0);
+          });
+        const topStrat = alignedStrats[0];
+        const topQuant = topStrat ? quantById.get(topStrat.strategyId) : undefined;
+        if (topStrat && (quantReport.status !== 'SELECTED' || !topQuant || topQuant.eligible || quantReport.selectedStrategy?.strategyId === topStrat.strategyId)) {
+          pattern = {
+            type: (topStrat.strategyId.toUpperCase().replace(/[^A-Z0-9_]/g, '_')) as any,
+            nameAr: `استراتيجية سبع المدمجة (${topStrat.strategyName})`,
+            nameEn: `SBAA Integrated (${topStrat.strategyName})`,
+            direction: agreedDir,
+            confidence: (topStrat.normalizedScore ?? 75) / 100,
+            candleIndex: candles.length - 1,
+            triggerPrice: candles[candles.length - 1].close,
+            descriptionAr:
+              quantReport.status === 'SELECTED' && topQuant
+                ? `تأكيد كمي OOS عبر ${topStrat.strategyName} (QuantScore ${topQuant.quantScore}/100) مع توافق ${alignedStrats.length} استراتيجيات`
+                : `تأكيد توافق ${alignedStrats.length} استراتيجيات بقيادة ${topStrat.strategyName} داخل محرك سبع`,
+            descriptionEn:
+              quantReport.status === 'SELECTED' && topQuant
+                ? `Walk-forward OOS validated ${topStrat.strategyName} (QuantScore ${topQuant.quantScore}/100) with ${alignedStrats.length} aligned strategies`
+                : `Confluence of ${alignedStrats.length} integrated strategies led by ${topStrat.strategyName} within SBAA`,
+            isConfirmed: true,
+          };
+        }
       }
     }
 
@@ -385,6 +449,10 @@ export class SbaaStrategyEngine {
     if (!isReadOnly) {
       this.state = 'SIGNAL_SCORING';
     }
+    const maxStaleMs = Math.max(60_000, timeframe * 4000);
+    const lastCandleMs = (lastCandle?.time || 0) > 1e11 ? lastCandle.time : (lastCandle?.time || 0) * 1000;
+    const isStaleData = !candlesOverride && lastCandleMs > 0 ? (Date.now() - lastCandleMs) > maxStaleMs : false;
+
     const evalResult = SbaaScoringEngine.evaluate({
       candles,
       pattern,
@@ -392,7 +460,7 @@ export class SbaaStrategyEngine {
       mtfState,
       isClosedCandle,
       isConnected: options?.ignoreConnectionGate ? true : (this.poService ? this.poService.isConnected() : true),
-      isStaleData: false,
+      isStaleData,
       recentSignalsHistory: this.recentExecutedSignals,
     });
 
@@ -427,14 +495,15 @@ export class SbaaStrategyEngine {
       tradeStatus: 'NOT_TRIGGERED',
     };
 
-    // Step 5: Risk Validation & Auto Demo Execution (strictly single-orchestrated, never dual-worker)
+    // Step 5: Risk Validation & Live Execution (strictly single-orchestrated, never dual-worker)
     if (!isReadOnly && options?.autoExecute && evalResult.isQualifiedForDemo && this.config.autoDemoExecution && evalResult.decision !== 'WAIT') {
       this.state = 'RISK_VALIDATION';
+      const isDemoActive = this.poService ? this.poService.getAccountMode() === 'DEMO' : false;
       const riskCheck = this.riskGuardian.validateTradeExecution({
         amount: this.config.baseTradeAmount,
         signalId: logRecord.id,
         candleTimestamp: candles[candles.length - 1].time,
-        isDemo: true, // Strictly Demo
+        isDemo: isDemoActive,
       });
 
       if (riskCheck.allowed) {
@@ -444,7 +513,7 @@ export class SbaaStrategyEngine {
         this.state = 'NO_TRADE';
         logRecord.tradeStatus = 'REJECTED';
         logRecord.rejectionReason = riskCheck.reasonAr;
-        logRecord.reasonAr += ` [تم رفض التنفيذ التجريبي: ${riskCheck.reasonAr}]`;
+        logRecord.reasonAr += ` [تم رفض التنفيذ: ${riskCheck.reasonAr}]`;
       }
     } else if (!isReadOnly) {
       this.state = evalResult.decision === 'WAIT' ? 'SCANNING' : 'NO_TRADE';
@@ -513,27 +582,38 @@ export class SbaaStrategyEngine {
 
   private calculateMtfState(asset: string, mtfTimeframe: number, baseTf?: number, baseCandles?: Candle[]): SbaaMtfState {
     let candles = this.candleBuilder.getCandles(asset, mtfTimeframe);
-    if ((!candles || candles.length < 15) && baseCandles && baseTf) {
-      candles = this.resampleMtfCandles(asset, baseCandles, baseTf, mtfTimeframe);
+    if ((!candles || candles.length < 15) && this.marketDataStore) {
+      const storeMtf = this.marketDataStore.getClosedCandlesFor(asset, mtfTimeframe);
+      if (storeMtf && storeMtf.length >= 15) {
+        candles = storeMtf;
+      }
+    }
+    let resolvedBaseCandles = baseCandles;
+    const effectiveBaseTf = baseTf || this.activeTimeframe || this.poService?.getTimeframe() || 60;
+    if ((!resolvedBaseCandles || resolvedBaseCandles.length < 15) && this.marketDataStore) {
+      resolvedBaseCandles = this.marketDataStore.getClosedCandlesFor(asset, effectiveBaseTf);
+    }
+    if ((!candles || candles.length < 15) && resolvedBaseCandles && effectiveBaseTf < mtfTimeframe) {
+      candles = this.resampleMtfCandles(asset, resolvedBaseCandles, effectiveBaseTf, mtfTimeframe);
     }
     if (!candles || candles.length < 15) {
       return {
         timeframe: mtfTimeframe,
-        trend: 'RANGING',
+        trend: 'INSUFFICIENT',
         ema20: null,
         ema50: null,
         ema200: null,
         rsi: null,
         nearestSupport: null,
         nearestResistance: null,
-        alignsWithTrigger: true,
+        alignsWithTrigger: false,
       };
     }
 
     const closes = candles.map((c) => c.close);
     const ema20 = calculateEMA(closes, 20);
     const ema50 = calculateEMA(closes, 50);
-    const ema200 = calculateEMA(closes, Math.min(200, closes.length));
+    const ema200 = closes.length >= 200 ? calculateEMA(closes, 200) : null;
     const rsi = calculateRSI(closes, 14);
 
     let trend: SbaaMtfState['trend'] = 'RANGING';
@@ -559,6 +639,15 @@ export class SbaaStrategyEngine {
   }
 
   private async executeDemoTrade(logRecord: SbaaDetectionLogRecord, triggerCandle: Candle) {
+    // Strictly require verified user Demo SSD connection — ZERO execution when unlinked
+    if (!this.poService || !this.poService.isConnected() || !this.poService.isAuthVerified()) {
+      logRecord.tradeStatus = 'NO_SSD_LINKED';
+      logRecord.reasonAr = 'يرجى ربط حساب SSD الخاص بك أولًا';
+      this.state = 'NO_TRADE';
+      this.notifyUpdate();
+      return;
+    }
+
     this.state = 'DEMO_EXECUTED';
     const stake = this.config.baseTradeAmount;
     const action = logRecord.direction === 'BUY' ? 'call' : 'put';
@@ -567,7 +656,8 @@ export class SbaaStrategyEngine {
     this.recentExecutedSignals.push({
       patternType: logRecord.patternType,
       timestamp: Date.now(),
-      candleIndex: 0,
+      candleIndex: Math.max(0, (this.marketDataStore?.getClosedCandlesFor(logRecord.asset, logRecord.timeframe || this.activeTimeframe || 60).length ?? 1) - 1),
+      candleTimestamp: triggerCandle.time,
     });
     if (this.recentExecutedSignals.length > 20) {
       this.recentExecutedSignals.shift();
@@ -577,74 +667,34 @@ export class SbaaStrategyEngine {
     logRecord.stake = stake;
     logRecord.entryPrice = triggerCandle.close;
 
-    // Dispatch via PocketOptionService if connected, otherwise Paper Trading simulation
-    if (this.poService && this.poService.isConnected() && this.poService.isAuthVerified()) {
-      try {
-        const tf = logRecord.timeframe || this.activeTimeframe || 60;
-        const isBreakout = logRecord.patternType.includes('BREAKOUT') || logRecord.patternType.includes('BOS') || logRecord.patternType.includes('CHOCH') || logRecord.patternType.includes('MOMENTUM');
-        const durationCandles = isBreakout && tf <= 900 ? 2 : 1;
-        const dealDuration = tf * durationCandles;
+    const tf = logRecord.timeframe || this.activeTimeframe || 60;
+    const isBreakout =
+      logRecord.patternType.includes('BREAKOUT') ||
+      logRecord.patternType.includes('BOS') ||
+      logRecord.patternType.includes('CHOCH') ||
+      logRecord.patternType.includes('MOMENTUM');
+    const durationCandles = isBreakout && tf <= 900 ? 2 : 1;
+    const dealDuration = tf * durationCandles;
 
-        const orderRes = await this.poService.openDeal({
-          asset: logRecord.asset,
-          action,
-          amount: stake,
-          time: dealDuration,
-        });
-
-        if (orderRes && orderRes.success) {
-          const dealId = String(orderRes.deal?.id || orderRes.requestId || `demo_deal_${Date.now()}`);
-          logRecord.demoTradeId = dealId;
-          logRecord.tradeStatus = 'DEMO_OPEN';
-          this.activeDemoTrades.set(dealId, logRecord);
-          this.state = 'POSITION_MONITORING';
-        } else {
-          // Fallback to internal paper trading simulation with notice
-          this.runPaperTradingSimulation(logRecord, action, stake, triggerCandle);
-        }
-      } catch (err: any) {
-        this.runPaperTradingSimulation(logRecord, action, stake, triggerCandle);
-      }
+    const orderRes = await this.poService.openDeal({
+      asset: logRecord.asset,
+      action,
+      amount: stake,
+      time: dealDuration,
+      strategyName: logRecord.patternNameAr || 'SBAA Live Execution',
+    });
+    if (orderRes && orderRes.success && orderRes.deal) {
+      const dealId = String(orderRes.deal.id || orderRes.requestId || `deal_${Date.now()}`);
+      logRecord.demoTradeId = dealId;
+      logRecord.tradeStatus = 'DEMO_OPEN';
+      this.activeDemoTrades.set(dealId, logRecord);
+      this.state = 'POSITION_MONITORING';
+      this.totalDemoTrades++;
     } else {
-      // Paper Trading Simulation (Section 14 requirement: If broker API unavailable, use Paper Trading with clear transparency)
-      this.runPaperTradingSimulation(logRecord, action, stake, triggerCandle);
+      logRecord.tradeStatus = 'DEMO_FAILED';
+      logRecord.rejectionReason = orderRes?.error;
+      this.state = 'NO_TRADE';
     }
-
-    this.totalDemoTrades++;
-  }
-
-  private runPaperTradingSimulation(
-    logRecord: SbaaDetectionLogRecord,
-    action: 'call' | 'put',
-    stake: number,
-    triggerCandle: Candle
-  ) {
-    const simDealId = `paper_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    logRecord.demoTradeId = simDealId;
-    logRecord.tradeStatus = 'DEMO_OPEN';
-    this.activeDemoTrades.set(simDealId, logRecord);
-    this.state = 'POSITION_MONITORING';
-
-    // Simulate completion after timeframe expiration
-    setTimeout(() => {
-      const currentCandles = this.candleBuilder.getCandles(logRecord.asset, logRecord.timeframe);
-      const closePrice =
-        currentCandles.length > 0
-          ? currentCandles[currentCandles.length - 1].close
-          : triggerCandle.close;
-
-      const isWin = action === 'call' ? closePrice > triggerCandle.close : closePrice < triggerCandle.close;
-      const isDraw = closePrice === triggerCandle.close;
-      const profit = isWin ? Number((stake * 0.88).toFixed(2)) : isDraw ? 0 : -stake;
-
-      this.handleBrokerDealClosed({
-        id: simDealId,
-        profit,
-        closePrice,
-        openPrice: triggerCandle.close,
-        amount: stake,
-      });
-    }, Math.max(3000, logRecord.timeframe * 1000));
   }
 
   public handleBrokerDealClosed(deal: any) {
@@ -756,11 +806,70 @@ export class SbaaStrategyEngine {
       circuitBreakerReason: riskStatus.circuitBreakerReason,
       lastAnalysisTimestamp: this.lastAnalysisTimestamp,
       mtfMatrix: {
-        '1M': this.calculateMtfState(this.poService?.getActiveAsset() || 'EURUSD_otc', 60),
-        '5M': this.calculateMtfState(this.poService?.getActiveAsset() || 'EURUSD_otc', 300),
-        '15M': this.calculateMtfState(this.poService?.getActiveAsset() || 'EURUSD_otc', 900),
+        '1M': this.calculateMtfState(this.poService?.getActiveAsset() || this.activeAsset || 'EURUSD_otc', 60, this.activeTimeframe || 60),
+        '5M': this.calculateMtfState(this.poService?.getActiveAsset() || this.activeAsset || 'EURUSD_otc', 300, this.activeTimeframe || 60),
+        '15M': this.calculateMtfState(this.poService?.getActiveAsset() || this.activeAsset || 'EURUSD_otc', 900, this.activeTimeframe || 60),
       },
+      quantSelection: this.lastQuantReport
+        ? {
+            status: this.lastQuantReport.status,
+            selectedStrategyId: this.lastQuantReport.selectedStrategy?.strategyId ?? null,
+            selectedStrategyName: this.lastQuantReport.selectedStrategy?.strategyName ?? null,
+            quantScore: this.lastQuantReport.selectedStrategy?.quantScore ?? null,
+            regime: this.lastQuantReport.marketRegime.regime,
+            regimeAr: this.lastQuantReport.marketRegime.labelAr,
+            reasonAr: this.lastQuantReport.summaryReasonAr,
+            evaluatedCount: this.lastQuantReport.evaluatedStrategies.length,
+            eligibleCount: this.lastQuantReport.evaluatedStrategies.filter((s) => s.eligible).length,
+            inputHash: this.lastQuantReport.inputHash,
+          }
+        : null,
     };
+  }
+
+  public getQuantSelectionReport(
+    asset?: string,
+    timeframe?: number,
+    candlesOverride?: Candle[],
+    options?: { includePythonTrendPro?: boolean; persistLog?: boolean; minCandles?: number }
+  ): QuantSelectionDecisionLog {
+    const targetAsset = asset || this.poService?.getActiveAsset() || this.activeAsset || 'EURUSD_otc';
+    const targetTf = timeframe || this.poService?.getTimeframe() || this.activeTimeframe || 60;
+    const rawStoreCandles =
+      candlesOverride ||
+      (this.marketDataStore
+        ? this.config.requireClosedCandle
+          ? this.marketDataStore.getClosedCandlesFor(targetAsset, targetTf)
+          : this.marketDataStore.getCandles(targetAsset, targetTf)
+        : []);
+    const candles =
+      rawStoreCandles && rawStoreCandles.length > 0
+        ? rawStoreCandles
+        : this.config.requireClosedCandle
+        ? this.candleBuilder.getClosedCandles(targetAsset, targetTf)
+        : this.candleBuilder.getCandles(targetAsset, targetTf);
+
+    const report = options?.includePythonTrendPro
+      ? QuantStrategySelector.selectBestStrategyWithPython(candles, {
+          asset: targetAsset,
+          timeframe: targetTf,
+          persistLog: options?.persistLog,
+          scopeId: this.scopeId,
+          minCandles: options?.minCandles,
+        })
+      : QuantStrategySelector.selectBestStrategy(candles, {
+          asset: targetAsset,
+          timeframe: targetTf,
+          persistLog: options?.persistLog,
+          scopeId: this.scopeId,
+          minCandles: options?.minCandles,
+        });
+    this.lastQuantReport = report;
+    return report;
+  }
+
+  public getQuantDecisionLogs(limit: number = 30): QuantSelectionDecisionLog[] {
+    return QuantStrategySelector.getDecisionLogs(this.scopeId, limit);
   }
 
   public getDetectionLogs(limit: number = 100): SbaaDetectionLogRecord[] {

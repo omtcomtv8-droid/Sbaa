@@ -94,10 +94,16 @@ export async function safeFetchJson<T = any>(
       }
 
       if (!res.ok) {
+        const nonJsonFallback =
+          res.status === 403
+            ? 'رفضت بوابة الطلبات أو قاعدة البيانات الصلاحية (403). يرجى تحديث الجلسة أو التأكد من ربط حساب المالك المعتمد.'
+            : res.status === 401
+            ? 'انتهت صلاحية جلسة التحقق (401). يرجى إعادة تسجيل الدخول.'
+            : `تعذر إتمام الطلب (HTTP ${res.status})`;
         const fallbackError =
           (parsed as any)?.error ||
           (parsed as any)?.message ||
-          (trimmed && !trimmed.startsWith('<') ? trimmed.slice(0, 180) : `HTTP ${res.status}`);
+          (trimmed && !trimmed.startsWith('<') ? trimmed.slice(0, 180) : nonJsonFallback);
         return {
           ok: false,
           status: res.status,

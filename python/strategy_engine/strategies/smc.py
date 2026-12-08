@@ -61,10 +61,9 @@ class SmcStrategy(BaseStrategy):
 
     def detect_fair_value_gaps(self, candles: List[Candle]) -> List[Dict[str, Any]]:
         fvgs = []
-        # FVG يتطلب 3 شموع متتالية: الشمعة 0 و 2 يوجد فراغ سعري بينهما
-        for i in range(len(candles) - 15, len(candles) - 1):
-            if i < 2:
-                continue
+        # FVG يتطلب 3 شموع متتالية، مع استبعاد الفجوات التي تم ملؤها (Mitigated) مسبقاً
+        start_idx = max(2, len(candles) - 15)
+        for i in range(start_idx, len(candles) - 1):
             c0 = candles[i - 2]
             c1 = candles[i - 1]
             c2 = candles[i]
@@ -73,25 +72,29 @@ class SmcStrategy(BaseStrategy):
             if c2.low > c0.high:
                 gap_size = c2.low - c0.high
                 if gap_size / c1.close >= self.fvg_min_size_ratio:
-                    fvgs.append({
-                        "type": "BULLISH_FVG",
-                        "top": c2.low,
-                        "bottom": c0.high,
-                        "size": gap_size,
-                        "index": i - 1
-                    })
+                    invalidated = any(candles[k].close < c0.high for k in range(i + 1, len(candles) - 1))
+                    if not invalidated:
+                        fvgs.append({
+                            "type": "BULLISH_FVG",
+                            "top": c2.low,
+                            "bottom": c0.high,
+                            "size": gap_size,
+                            "index": i - 1
+                        })
 
             # Bearish FVG: High الشمعة 2 أقل من Low الشمعة 0
             elif c2.high < c0.low:
                 gap_size = c0.low - c2.high
                 if gap_size / c1.close >= self.fvg_min_size_ratio:
-                    fvgs.append({
-                        "type": "BEARISH_FVG",
-                        "top": c0.low,
-                        "bottom": c2.high,
-                        "size": gap_size,
-                        "index": i - 1
-                    })
+                    invalidated = any(candles[k].close > c0.low for k in range(i + 1, len(candles) - 1))
+                    if not invalidated:
+                        fvgs.append({
+                            "type": "BEARISH_FVG",
+                            "top": c0.low,
+                            "bottom": c2.high,
+                            "size": gap_size,
+                            "index": i - 1
+                        })
 
         return fvgs
 
@@ -125,22 +128,21 @@ class SmcStrategy(BaseStrategy):
         curr = candles[-1]
         prev = candles[-2]
         curr_price = curr.close
+        bar_range = max(1e-8, curr.high - curr.low)
+        body_ratio = abs(curr.close - curr.open) / bar_range
 
         last_sh = swing_highs[-1]
-        prev_sh = swing_highs[-2]
         last_sl = swing_lows[-1]
-        prev_sl = swing_lows[-2]
 
-        # 1. كشف كسر الهيكل الصاعد (Bullish BOS) أو تغير السلوك (CHoCH)
-        is_bull_bos = curr.close > last_sh["price"] and prev.close <= last_sh["price"]
-        # 2. كشف كسر الهيكل الهابط (Bearish BOS)
-        is_bear_bos = curr.close < last_sl["price"] and prev.close >= last_sl["price"]
+        # 1. كشف كسر الهيكل الصاعد (Bullish BOS) مع جودة جسم الشمعة
+        is_bull_bos = curr.close > last_sh["price"] and prev.close <= last_sh["price"] and curr.close > curr.open and body_ratio >= 0.35
+        # 2. كشف كسر الهيكل الهابط (Bearish BOS) مع جودة جسم الشمعة
+        is_bear_bos = curr.close < last_sl["price"] and prev.close >= last_sl["price"] and curr.close < curr.open and body_ratio >= 0.35
 
-        # كشف فجوة FVG نشطة يتم اختبارها حالياً
+        # كشف فجوة FVG نشطة غير مملوءة يتم اختبارها حالياً
         testing_bull_fvg = any(f["type"] == "BULLISH_FVG" and f["bottom"] <= curr_price <= f["top"] for f in fvgs)
         testing_bear_fvg = any(f["type"] == "BEARISH_FVG" and f["bottom"] <= curr_price <= f["top"] for f in fvgs)
 
-        # تحديد كتلة الأوامر الصاعدة (Bullish Order Block): آخر شمعة هابطة قبل الحركة الصاعدة العنيفة
         bull_ob_price = last_sl["price"]
         bear_ob_price = last_sh["price"]
 
@@ -155,7 +157,7 @@ class SmcStrategy(BaseStrategy):
         }
 
         # حالة 1: كسر هيكل صاعد مؤكد (Bullish BOS) أو ارتداد من Bullish FVG
-        if is_bull_bos or (testing_bull_fvg and curr.close > curr.open):
+        if is_bull_bos or (testing_bull_fvg and curr.close > curr.open and body_ratio >= 0.35):
             conf = 88.0 if is_bull_bos else 80.0
             trigger = "كسر هيكل صاعد (BOS)" if is_bull_bos else "إعادة اختبار فجوة القيمة العادلة (Bullish FVG)"
             return StrategyDecision(
@@ -168,7 +170,7 @@ class SmcStrategy(BaseStrategy):
             )
 
         # حالة 2: كسر هيكل هابط مؤكد (Bearish BOS) أو ارتداد من Bearish FVG
-        if is_bear_bos or (testing_bear_fvg and curr.close < curr.open):
+        if is_bear_bos or (testing_bear_fvg and curr.close < curr.open and body_ratio >= 0.35):
             conf = 88.0 if is_bear_bos else 80.0
             trigger = "كسر هيكل هابط (Bearish BOS)" if is_bear_bos else "إعادة اختبار فجوة القيمة العادلة (Bearish FVG)"
             return StrategyDecision(

@@ -4,15 +4,22 @@ import path from 'path';
 import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
 import { PocketOptionService } from './server/PocketOptionService';
-import { AccountMode } from './server/types';
 import { HistoricalCandleService } from './server/HistoricalCandleService';
 import { createAdminRouter } from './server/routes/adminRoutes';
 import { createActivationRouter } from './server/routes/activationRoutes';
 import { createTelegramRouter } from './server/routes/telegramRoutes';
 import { telegramBotService } from './server/services/TelegramBotService';
 import { activationManager } from './server/services/ActivationManager';
-import { extractRequestTokens } from './server/utils/authVerifier';
+import { extractRequestTokens, verifyFirebaseIdToken } from './server/utils/authVerifier';
 import { workspaceManager, UserWorkspace } from './server/services/UserWorkspaceManager';
+import {
+  CROSS_USER_FORBIDDEN_MESSAGE,
+  NO_SSD_MESSAGE,
+  userSsdConnectionService,
+} from './server/services/UserSsdConnectionService';
+import { isTrendFollowingProStrategy, pythonStrategyBridge } from './server/PythonStrategyBridge';
+import { SbaaAuditService } from './server/sbaa/SbaaAuditService';
+import { QuantStrategySelector } from './server/sbaa/QuantStrategySelector';
 
 // Prevent process crash from unhandled socket drops or transient network rejections
 process.on('uncaughtException', (err) => {
@@ -22,7 +29,30 @@ process.on('unhandledRejection', (reason) => {
   console.error('[SERVER UNHANDLED REJECTION]:', reason);
 });
 
-async function resolveUserWorkspace(req: Request, res: Response): Promise<UserWorkspace | null> {
+function extractCrossUserTarget(req: Request): string | null {
+  const candidates = [
+    req.body?.userId,
+    req.body?.user_id,
+    req.body?.targetUserId,
+    req.body?.appUserId,
+    req.query?.userId,
+    req.query?.user_id,
+    req.params?.userId,
+    req.headers['x-target-user-id'],
+  ];
+  for (const cand of candidates) {
+    if (typeof cand === 'string' && cand.trim().length > 0) {
+      return cand.trim();
+    }
+  }
+  return null;
+}
+
+async function resolveUserWorkspace(
+  req: Request,
+  res: Response,
+  opts?: { skipRestore?: boolean }
+): Promise<{ ws: UserWorkspace; firebaseIdToken?: string } | null> {
   const { sessionToken, deviceToken, firebaseIdToken } = extractRequestTokens(req);
 
   if (!sessionToken) {
@@ -52,12 +82,40 @@ async function resolveUserWorkspace(req: Request, res: Response): Promise<UserWo
     return null;
   }
 
-  return workspaceManager.getOrCreateWorkspace(validation.user.uid, validation.user.email);
+  const verifiedUid = validation.user.uid;
+  if (firebaseIdToken) {
+    const fbCheck = await verifyFirebaseIdToken(firebaseIdToken);
+    if (fbCheck.ok && fbCheck.user && fbCheck.user.uid !== verifiedUid) {
+      res.status(403).json({
+        success: false,
+        ok: false,
+        errorCode: 'FORBIDDEN_CROSS_USER_ACCESS',
+        error: CROSS_USER_FORBIDDEN_MESSAGE,
+      });
+      return null;
+    }
+  }
+
+  const requestedTarget = extractCrossUserTarget(req);
+  if (requestedTarget && requestedTarget !== verifiedUid) {
+    res.status(403).json({
+      success: false,
+      ok: false,
+      errorCode: 'FORBIDDEN_CROSS_USER_ACCESS',
+      error: CROSS_USER_FORBIDDEN_MESSAGE,
+    });
+    return null;
+  }
+
+  const ws = workspaceManager.getOrCreateWorkspace(verifiedUid, validation.user.email);
+  if (!opts?.skipRestore) {
+    await userSsdConnectionService.restoreUserWorkspaceIfNeeded(ws, firebaseIdToken).catch(() => {});
+  }
+  return { ws, firebaseIdToken };
 }
 
-async function startServer() {
+export async function createServerApp(options?: { enableVite?: boolean }) {
   const app = express();
-  const PORT = 3000;
   app.set('trust proxy', 1);
 
   // Support large base64 image uploads for chart computer vision analysis
@@ -77,7 +135,7 @@ async function startServer() {
   telegramBotService.setPocketOptionService(() => workspaceManager.getOwnerWorkspace()?.poService || null);
 
   // Automatic server-side license expiration sweep (kicks only the expired user's workspace)
-  setInterval(() => {
+  const sweepTimer = setInterval(() => {
     activationManager
       .sweepExpiredLicenses()
       .then((expired) => {
@@ -89,12 +147,177 @@ async function startServer() {
         console.warn('[SERVER] License sweep error:', err);
       });
   }, 5000);
+  if (typeof sweepTimer.unref === 'function') sweepTimer.unref();
 
   // ==================== ISOLATED PER-USER TRADING & TERMINAL API ROUTES ====================
 
+  // Dedicated Per-User SSD Connection Management Routes (ZERO admin/global fallback)
+  app.get('/api/ssd/connection', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res, { skipRestore: true });
+    if (!resolved) return;
+    const { ws, firebaseIdToken } = resolved;
+
+    try {
+      const connection = await userSsdConnectionService.getUserConnection(ws.userId, firebaseIdToken);
+      const hasSecret = userSsdConnectionService.hasEncryptedSecret(ws.userId);
+      const connected = Boolean(
+        connection &&
+          connection.connection_status === 'CONNECTED' &&
+          hasSecret
+      );
+      const diag = ws.getDiagnosticsWithSimulation();
+      const accountType: 'REAL' | 'DEMO' =
+        connection?.account_type === 'DEMO' ||
+        (!connection?.account_type && (diag?.account?.accountMode === 'DEMO' || diag?.account?.isDemo === true))
+          ? 'DEMO'
+          : 'REAL';
+      res.json({
+        success: true,
+        connected,
+        accountType,
+        connection,
+        diagnostics: diag,
+        message: !connection || !hasSecret || connection.connection_status === 'DISCONNECTED'
+          ? NO_SSD_MESSAGE
+          : undefined,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 500).json({
+        success: false,
+        error: err?.message || 'تعذر جلب حالة اتصال SSD',
+      });
+    }
+  });
+
+  app.post('/api/ssd/connect', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res, { skipRestore: true });
+    if (!resolved) return;
+    const { ws, firebaseIdToken } = resolved;
+
+    try {
+      const { sessionToken, session, endpoint, uid, attemptId, timeoutMs, isDemo, mode } = req.body || {};
+      const tokenStr =
+        typeof sessionToken === 'string' && sessionToken.trim()
+          ? sessionToken.trim()
+          : typeof session === 'string' && session.trim()
+          ? session.trim()
+          : '';
+
+      if (!tokenStr) {
+        return res.status(400).json({
+          success: false,
+          ok: false,
+          errorCode: 'SSD_NOT_LINKED',
+          error: NO_SSD_MESSAGE,
+        });
+      }
+
+      const result = await userSsdConnectionService.connectUserSsd({
+        userId: ws.userId,
+        userEmail: ws.userEmail,
+        sessionToken: tokenStr,
+        endpoint: typeof endpoint === 'string' ? endpoint : undefined,
+        uid,
+        isDemo: typeof isDemo === 'boolean' ? isDemo : undefined,
+        mode: mode === 'DEMO' || mode === 'REAL' ? mode : undefined,
+        attemptId,
+        timeoutMs: timeoutMs ? Number(timeoutMs) : 15000,
+        firebaseIdToken,
+      });
+
+      if (!result.success) {
+        return res.status(400).json(result);
+      }
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(err?.statusCode || 500).json({
+        success: false,
+        ok: false,
+        error: err?.message || 'فشل ربط حساب SSD الخاص بك.',
+      });
+    }
+  });
+
+  app.get('/api/ssd/balance', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res, { skipRestore: true });
+    if (!resolved) return;
+    const { ws, firebaseIdToken } = resolved;
+
+    try {
+      const balRes = await userSsdConnectionService.fetchUserBalance(ws.userId, {
+        userEmail: ws.userEmail,
+        firebaseIdToken,
+        timeoutMs: req.query.timeoutMs ? Number(req.query.timeoutMs) : undefined,
+      });
+
+      if (!balRes.ok) {
+        return res.status(balRes.statusCode).json({
+          success: false,
+          ok: false,
+          errorCode: balRes.errorCode,
+          error: balRes.error,
+          balance: null,
+          accountType: balRes.accountType || 'REAL',
+          connectionStatus: balRes.connectionStatus,
+          connection: balRes.connection,
+        });
+      }
+
+      return res.json({
+        success: true,
+        ok: true,
+        balance: balRes.balance,
+        accountType: balRes.accountType || 'REAL',
+        connectionStatus: balRes.connectionStatus,
+        connection: balRes.connection,
+        diagnostics: ws.getDiagnosticsWithSimulation(),
+      });
+    } catch (err: any) {
+      return res.status(err?.statusCode || 500).json({
+        success: false,
+        ok: false,
+        balance: null,
+        error: err?.message || 'تعذر جلب الرصيد',
+      });
+    }
+  });
+
+  app.post('/api/ssd/disconnect', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res, { skipRestore: true });
+    if (!resolved) return;
+    const { ws, firebaseIdToken } = resolved;
+
+    try {
+      const result = await userSsdConnectionService.disconnectUserSsd(ws.userId, {
+        deleteRecord: false,
+        firebaseIdToken,
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(err?.statusCode || 500).json({ success: false, error: err?.message });
+    }
+  });
+
+  app.delete('/api/ssd/connection', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res, { skipRestore: true });
+    if (!resolved) return;
+    const { ws, firebaseIdToken } = resolved;
+
+    try {
+      const result = await userSsdConnectionService.disconnectUserSsd(ws.userId, {
+        deleteRecord: true,
+        firebaseIdToken,
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(err?.statusCode || 500).json({ success: false, error: err?.message });
+    }
+  });
+
   app.get('/api/status', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       const asset = ws.poService.getActiveAsset();
@@ -106,7 +329,7 @@ async function startServer() {
 
       res.json({
         diagnostics: {
-          ...ws.poService.getDiagnostics(),
+          ...ws.getDiagnosticsWithSimulation(),
           marketStore: marketDiagnostics,
         },
         marketDiagnostics,
@@ -121,7 +344,7 @@ async function startServer() {
     } catch (err: any) {
       console.error('[API] /api/status error:', err);
       res.status(200).json({
-        diagnostics: ws.poService.getDiagnostics(),
+        diagnostics: ws.getDiagnosticsWithSimulation(),
         activeAsset: ws.poService.getActiveAsset(),
         timeframe: ws.poService.getTimeframe(),
         isAnalyzing: ws.strategyEngine.isAnalyzing(),
@@ -135,8 +358,9 @@ async function startServer() {
   });
 
   app.get('/api/assets', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       const assets = ws.poService.getAssets();
@@ -148,8 +372,9 @@ async function startServer() {
   });
 
   app.get('/api/candles', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       const asset = (req.query.asset as string) || ws.poService.getActiveAsset();
@@ -189,8 +414,9 @@ async function startServer() {
   });
 
   app.get('/api/indicators', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       const asset = (req.query.asset as string) || ws.poService.getActiveAsset();
@@ -208,8 +434,9 @@ async function startServer() {
   });
 
   app.get('/api/signals', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       const asset = ws.poService.getActiveAsset();
@@ -233,8 +460,9 @@ async function startServer() {
   });
 
   app.get('/api/history', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       res.json({
@@ -248,8 +476,9 @@ async function startServer() {
   });
 
   app.post('/api/history/clear', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       const result = ws.strategyEngine.clearSignalHistory();
@@ -264,8 +493,9 @@ async function startServer() {
   });
 
   app.get('/api/performance', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       res.json(ws.strategyEngine.getPerformanceMetrics());
@@ -275,30 +505,291 @@ async function startServer() {
     }
   });
 
+  const getClosedCandlesForPython = (ws: UserWorkspace, asset: string, timeframe: number) => {
+    const storeClosed = ws.marketDataStore.getClosedCandlesFor(asset, timeframe) || [];
+    if (storeClosed.length > 0) return storeClosed.filter((c) => c.isClosed !== false);
+    const builderClosed = ws.candleBuilder.getClosedCandles(asset, timeframe) || [];
+    if (builderClosed.length > 0) return builderClosed.filter((c) => c.isClosed !== false);
+    return (ws.marketDataStore.getCandles(asset, timeframe) || []).filter((c) => c.isClosed !== false);
+  };
+
+  const getHtfClosedCandlesForPython = (ws: UserWorkspace, asset: string, timeframe: number) => {
+    const htfTf =
+      timeframe === 5 ? 60 :
+      timeframe === 15 ? 60 :
+      timeframe === 30 ? 300 :
+      timeframe === 60 ? 300 :
+      timeframe === 300 ? 900 :
+      timeframe === 900 ? 3600 :
+      timeframe === 1800 ? 14400 :
+      timeframe === 3600 ? 14400 :
+      timeframe === 14400 ? 86400 : undefined;
+    if (!htfTf) return { htfCandles: undefined, htfTimeframe: undefined };
+    const htfCandles = ws.marketDataStore.getClosedCandlesFor(asset, htfTf) || [];
+    if (htfCandles.length >= 55) {
+      return { htfCandles, htfTimeframe: htfTf };
+    }
+    return { htfCandles: undefined, htfTimeframe: undefined };
+  };
+
   app.get('/api/strategies', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       const asset = ws.poService.getActiveAsset();
       const timeframe = ws.poService.getTimeframe();
+      const closedCandles = getClosedCandlesForPython(ws, asset, timeframe);
+      const { htfCandles, htfTimeframe } = getHtfClosedCandlesForPython(ws, asset, timeframe);
+      const latestClosedTs = closedCandles.length > 0 ? closedCandles[closedCandles.length - 1].time : 0;
+
+      let pyResult = ws.strategyEngine.getPythonStrategyResult(asset, timeframe);
+      if (!pyResult || (latestClosedTs > 0 && pyResult.candleTimestamp !== latestClosedTs)) {
+        const evalRes = await pythonStrategyBridge.analyzeCandles({
+          asset,
+          timeframe,
+          candles: closedCandles,
+          htfCandles,
+          htfTimeframe,
+          checkFreshness: false,
+          stripTrailingUnclosed: false,
+        });
+        pyResult = evalRes.result;
+        ws.strategyEngine.updatePythonStrategyResult(asset, timeframe, pyResult);
+      }
+
       const signal = ws.strategyEngine.generateSignal(asset, timeframe, ws.getUpstreamGate());
       res.json({
         settings: ws.strategyEngine.getSettings(),
         strategies: signal.strategies || [],
+        pythonStrategies: pyResult ? [pyResult] : [],
+        pythonEngineStatus: pythonStrategyBridge.getStatus(),
+        turtleData: signal.turtleData || null,
+        ptjData: signal.ptjData || null,
       });
     } catch (err: any) {
       console.error('[API] /api/strategies error:', err);
       res.json({
         settings: ws.strategyEngine.getSettings(),
         strategies: [],
+        pythonStrategies: [],
+        pythonEngineStatus: pythonStrategyBridge.getStatus(),
+        turtleData: null,
+        ptjData: null,
       });
     }
   });
 
+  app.get('/api/turtle/state', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    const asset = String(req.query?.asset || ws.poService.getActiveAsset());
+    const timeframe = Number(req.query?.timeframe || ws.poService.getTimeframe());
+    const signal = ws.strategyEngine.generateSignal(asset, timeframe, ws.getUpstreamGate());
+    res.json({
+      success: true,
+      settings: ws.strategyEngine.getSettings().turtlePro,
+      turtleData: signal.turtleData || null,
+      signal,
+    });
+  });
+
+  app.post('/api/turtle/settings', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    try {
+      const incoming = req.body?.turtlePro || req.body || {};
+      const currentTurtle = ws.strategyEngine.getSettings().turtlePro || {};
+      ws.strategyEngine.updateSettings({
+        turtlePro: {
+          ...currentTurtle,
+          ...incoming,
+        },
+      });
+      const asset = ws.poService.getActiveAsset();
+      const timeframe = ws.poService.getTimeframe();
+      const signal = ws.strategyEngine.generateSignal(asset, timeframe, ws.getUpstreamGate());
+      const indicators = ws.strategyEngine.calculateIndicators(asset, timeframe);
+      const performance = ws.strategyEngine.getPerformanceMetrics();
+
+      ws.broadcastSSE('analysis', {
+        isAnalyzing: ws.strategyEngine.isAnalyzing(),
+        activeAsset: asset,
+        timeframe,
+        signal,
+        indicators,
+        performance,
+      });
+
+      res.json({
+        success: true,
+        settings: ws.strategyEngine.getSettings().turtlePro,
+        turtleData: signal.turtleData || null,
+        signal,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Error updating Turtle Pro settings',
+      });
+    }
+  });
+
+  app.get('/api/ptj/state', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    const asset = String(req.query?.asset || ws.poService.getActiveAsset());
+    const timeframe = Number(req.query?.timeframe || ws.poService.getTimeframe());
+    const signal = ws.strategyEngine.generateSignal(asset, timeframe, ws.getUpstreamGate());
+    res.json({
+      success: true,
+      settings: ws.strategyEngine.getSettings().ptjPro,
+      ptjData: signal.ptjData || null,
+      signal,
+    });
+  });
+
+  app.post('/api/ptj/settings', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    try {
+      const incoming = req.body?.ptjPro || req.body || {};
+      const currentPtj = ws.strategyEngine.getSettings().ptjPro || {};
+      ws.strategyEngine.updateSettings({
+        ptjPro: {
+          ...currentPtj,
+          ...incoming,
+        },
+      });
+      const asset = ws.poService.getActiveAsset();
+      const timeframe = ws.poService.getTimeframe();
+      const signal = ws.strategyEngine.generateSignal(asset, timeframe, ws.getUpstreamGate());
+      const indicators = ws.strategyEngine.calculateIndicators(asset, timeframe);
+      const performance = ws.strategyEngine.getPerformanceMetrics();
+
+      ws.broadcastSSE('analysis', {
+        isAnalyzing: ws.strategyEngine.isAnalyzing(),
+        activeAsset: asset,
+        timeframe,
+        signal,
+        indicators,
+        performance,
+      });
+
+      res.json({
+        success: true,
+        settings: ws.strategyEngine.getSettings().ptjPro,
+        ptjData: signal.ptjData || null,
+        signal,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Error updating PTJ PRO settings',
+      });
+    }
+  });
+
+  app.get('/api/strategies/trend-following-pro/status', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    const asset = ws.poService.getActiveAsset();
+    const timeframe = ws.poService.getTimeframe();
+    res.json({
+      success: true,
+      engineStatus: pythonStrategyBridge.getStatus(),
+      cachedResult: ws.strategyEngine.getPythonStrategyResult(asset, timeframe) || null,
+      stage1LiveAutotradingBlocked: true,
+    });
+  });
+
+  app.post('/api/strategies/trend-following-pro/analyze', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    try {
+      const asset = String(req.body?.asset || ws.poService.getActiveAsset());
+      const timeframe = Number(req.body?.timeframe || ws.poService.getTimeframe() || 300);
+      const candles = Array.isArray(req.body?.candles) && req.body.candles.length > 0
+        ? req.body.candles
+        : getClosedCandlesForPython(ws, asset, timeframe);
+      const { htfCandles, htfTimeframe } = getHtfClosedCandlesForPython(ws, asset, timeframe);
+
+      const evalRes = await pythonStrategyBridge.analyzeCandles({
+        asset,
+        timeframe,
+        candles,
+        htfCandles: Array.isArray(req.body?.htfCandles) ? req.body.htfCandles : htfCandles,
+        htfTimeframe: req.body?.htfTimeframe ? Number(req.body.htfTimeframe) : htfTimeframe,
+        checkFreshness: Boolean(req.body?.checkFreshness),
+        stripTrailingUnclosed: Boolean(req.body?.stripTrailingUnclosed),
+      });
+
+      ws.strategyEngine.updatePythonStrategyResult(asset, timeframe, evalRes.result);
+      res.json({
+        success: evalRes.ok,
+        strategy: evalRes.result,
+        raw: evalRes.raw || null,
+        error: evalRes.error || null,
+        engineStatus: pythonStrategyBridge.getStatus(),
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Python strategy analyze error',
+        engineStatus: pythonStrategyBridge.getStatus(),
+      });
+    }
+  });
+
+  app.post('/api/strategies/trend-following-pro/backtest', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    try {
+      const targetAsset = String(req.body?.asset || ws.poService.getActiveAsset());
+      const targetTf = Number(req.body?.timeframe || ws.poService.getTimeframe() || 300);
+      const candles = Array.isArray(req.body?.candles) && req.body.candles.length > 0
+        ? req.body.candles
+        : getClosedCandlesForPython(ws, targetAsset, targetTf);
+      const { htfCandles, htfTimeframe } = getHtfClosedCandlesForPython(ws, targetAsset, targetTf);
+
+      const btRes = await pythonStrategyBridge.backtestAsync({
+        asset: targetAsset,
+        timeframe: targetTf,
+        candles,
+        stake: req.body?.stake ? Number(req.body.stake) : 10,
+        payoutRatio: req.body?.payoutRatio ? Number(req.body.payoutRatio) : 0.88,
+        htfCandles,
+        htfTimeframe,
+      });
+
+      if (!btRes.ok) {
+        return res.status(500).json({ success: false, error: btRes.error || 'Python backtest error' });
+      }
+      res.json({ success: true, engine: 'python', report: btRes.report });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Python backtest error' });
+    }
+  });
+
   app.post('/api/strategy/settings', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     const settings = req.body;
     if (settings) {
@@ -315,8 +806,9 @@ async function startServer() {
   });
 
   app.post('/api/strategy/threshold', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       const threshold = Number(req.body.threshold ?? req.body.selectedThreshold);
@@ -347,26 +839,50 @@ async function startServer() {
   });
 
   app.post('/api/strategy/select', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     const { strategy } = req.body;
     ws.strategyEngine.updateSettings({ strategy, selectedStrategy: strategy });
     const asset = ws.poService.getActiveAsset();
     const timeframe = ws.poService.getTimeframe();
-    const signal = ws.strategyEngine.generateSignal(asset, timeframe, ws.getUpstreamGate());
+
+    let pyResult = ws.strategyEngine.getPythonStrategyResult(asset, timeframe);
+    let hasClosedForPy = false;
+    if (isTrendFollowingProStrategy(strategy)) {
+      const closedCandles = getClosedCandlesForPython(ws, asset, timeframe);
+      const { htfCandles, htfTimeframe } = getHtfClosedCandlesForPython(ws, asset, timeframe);
+      const evalRes = await pythonStrategyBridge.analyzeCandles({
+        asset,
+        timeframe,
+        candles: closedCandles,
+        htfCandles,
+        htfTimeframe,
+        checkFreshness: false,
+        stripTrailingUnclosed: false,
+      });
+      pyResult = evalRes.result;
+      ws.strategyEngine.updatePythonStrategyResult(asset, timeframe, pyResult);
+      hasClosedForPy = closedCandles.length >= 210 && evalRes.ok;
+    }
+
+    const signal = ws.strategyEngine.generateSignal(asset, timeframe, ws.getUpstreamGate(), hasClosedForPy);
     res.json({
       success: true,
       strategy,
       settings: ws.strategyEngine.getSettings(),
       signal,
+      pythonStrategies: pyResult ? [pyResult] : [],
+      pythonEngineStatus: pythonStrategyBridge.getStatus(),
     });
   });
 
   // START REAL-TIME ANALYSIS ENGINE
   app.post('/api/analysis/start', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     const { asset, timeframe, strategy, enabledStrategies } = req.body;
 
@@ -409,8 +925,9 @@ async function startServer() {
 
   // STOP REAL-TIME ANALYSIS ENGINE
   app.post('/api/analysis/stop', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     ws.strategyEngine.stopAnalysis();
 
@@ -435,8 +952,9 @@ async function startServer() {
   });
 
   app.get('/api/analysis/status', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     res.json({
       isAnalyzing: ws.strategyEngine.isAnalyzing(),
@@ -449,8 +967,9 @@ async function startServer() {
   });
 
   app.get('/api/analysis/snapshots', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     res.json({
       stateMachineState: ws.strategyEngine.getStateMachineState(),
@@ -460,8 +979,9 @@ async function startServer() {
   });
 
   app.post('/api/analysis/evaluate-dataset', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       const { candles, asset, timeframe } = req.body;
@@ -488,8 +1008,9 @@ async function startServer() {
   });
 
   app.post('/api/subscribe', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     const { asset, timeframe } = req.body;
     if (asset) {
@@ -510,8 +1031,9 @@ async function startServer() {
   });
 
   app.post('/api/timeframe', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       const rawTf = Number(req.body.timeframe);
@@ -558,14 +1080,14 @@ async function startServer() {
   });
 
   app.post('/api/settings', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws, firebaseIdToken } = resolved;
 
-    let { endpoint, sessionToken, isDemo, uid, settings } = req.body;
+    let { endpoint, sessionToken, uid, settings } = req.body;
 
     if (typeof endpoint === 'object' && endpoint !== null) {
       sessionToken = endpoint.sessionToken || sessionToken;
-      isDemo = endpoint.isDemo !== undefined ? endpoint.isDemo : isDemo;
       uid = endpoint.accountUid || endpoint.uid || uid;
       endpoint = endpoint.endpoint;
     }
@@ -574,33 +1096,49 @@ async function startServer() {
       ws.strategyEngine.updateSettings(settings);
     }
 
-    const lockedIsDemo = false;
-    ws.marketDataStore.setAccountMode('REAL', ws.poService.getSessionGeneration());
+    const requestedMode: 'REAL' = 'REAL';
+    ws.marketDataStore.setAccountMode(requestedMode, ws.poService.getSessionGeneration());
 
     const safeEndpoint =
       typeof endpoint === 'string' && !endpoint.toLowerCase().includes('demo-api')
         ? endpoint
         : undefined;
 
-    if (safeEndpoint || typeof sessionToken === 'string') {
-      ws.poService.updateConfig(
-        safeEndpoint,
-        typeof sessionToken === 'string' ? sessionToken : undefined,
-        lockedIsDemo,
-        uid
-      );
+    if (typeof sessionToken === 'string' && sessionToken.trim().length > 0) {
+      const connResult = await userSsdConnectionService.connectUserSsd({
+        userId: ws.userId,
+        userEmail: ws.userEmail,
+        sessionToken: sessionToken.trim(),
+        endpoint: safeEndpoint,
+        uid,
+        isDemo: false,
+        mode: 'REAL',
+        timeoutMs: 12000,
+        firebaseIdToken,
+      });
+      if (!connResult.success) {
+        return res.status(400).json({
+          success: false,
+          error: connResult.error || 'فشل الاتصال والمصادقة مع Pocket Option.',
+          strategySettings: ws.strategyEngine.getSettings(),
+          diagnostics: connResult.diagnostics || ws.getDiagnosticsWithSimulation(),
+        });
+      }
+    } else if (safeEndpoint) {
+      ws.poService.updateConfig(safeEndpoint, undefined, false, uid);
     }
 
     res.json({
       success: true,
       strategySettings: ws.strategyEngine.getSettings(),
-      diagnostics: ws.poService.getDiagnostics(),
+      diagnostics: ws.getDiagnosticsWithSimulation(),
     });
   });
 
   app.post('/api/strategies/toggle', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     const { strategyId, enabled } = req.body;
     if (strategyId) {
@@ -612,84 +1150,44 @@ async function startServer() {
   });
 
   app.post('/api/account/connect', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res, { skipRestore: true });
+    if (!resolved) return;
+    const { ws, firebaseIdToken } = resolved;
 
     try {
-      const { endpoint, sessionToken, isDemo, uid, mode, attemptId, timeoutMs } = req.body;
-      if (!sessionToken || typeof sessionToken !== 'string' || !sessionToken.trim()) {
-        res.status(400).json({ success: false, ok: false, error: 'Session / SSD token is required' });
-        return;
-      }
+      const { endpoint, sessionToken, session, uid, attemptId, timeoutMs, isDemo, mode } = req.body || {};
+      const effectiveSession =
+        typeof sessionToken === 'string' && sessionToken.trim()
+          ? sessionToken.trim()
+          : typeof session === 'string' && session.trim()
+          ? session.trim()
+          : '';
 
-      const effectiveSession = sessionToken.trim();
-      const effectiveUid = uid;
-
-      const preParse = PocketOptionService.parseCredentials(
-        effectiveSession,
-        isDemo === true,
-        effectiveUid ? Number(effectiveUid) : undefined
-      );
-
-      let determinedMode: AccountMode = 'REAL';
-      if (mode === 'REAL') {
-        determinedMode = 'REAL';
-      } else if (mode === 'DEMO' || isDemo === true || preParse.detectedModeFromPayload === 'DEMO') {
+      if (!effectiveSession) {
         res.status(400).json({
           success: false,
           ok: false,
-          error: 'تم إيقاف الحساب التجريبي (DEMO). يرجى استخدام جلسة الحساب الحقيقي فقط (isDemo=0).',
-          errorCode: 'DEMO_DISABLED',
+          error: NO_SSD_MESSAGE,
+          errorCode: 'SSD_NOT_LINKED',
         });
         return;
       }
 
-      const isDemoBool = false;
-      const parsed = PocketOptionService.parseCredentials(
-        effectiveSession,
-        isDemoBool,
-        effectiveUid ? Number(effectiveUid) : undefined
-      );
-      const targetUid = effectiveUid || parsed.uid;
-
-      let targetEndpoint =
-        endpoint && typeof endpoint === 'string' && endpoint.trim().length > 0
-          ? PocketOptionService.cleanEndpoint(endpoint.trim())
-          : undefined;
-
-      if (!targetEndpoint || targetEndpoint.includes('demo-api-')) {
-        targetEndpoint = 'wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket';
-      }
-
-      console.log(
-        `[PO-CONNECT:${ws.userId}] Connecting isolated account: Mode=${determinedMode} (isDemo=${isDemoBool}), PayloadDetected=${preParse.detectedModeFromPayload || 'NONE'}, Endpoint=${targetEndpoint}, UID=${targetUid || 'auto'}`
-      );
-
-      const result = await ws.poService.connectWithHandshake({
+      const result = await userSsdConnectionService.connectUserSsd({
+        userId: ws.userId,
+        userEmail: ws.userEmail,
         sessionToken: effectiveSession,
-        isDemo: isDemoBool,
-        endpoint: targetEndpoint,
-        uid: targetUid,
+        endpoint: typeof endpoint === 'string' ? endpoint : undefined,
+        uid,
+        isDemo: typeof isDemo === 'boolean' ? isDemo : undefined,
+        mode: mode === 'DEMO' || mode === 'REAL' ? mode : undefined,
         attemptId,
         timeoutMs: timeoutMs ? Number(timeoutMs) : 15000,
+        firebaseIdToken,
       });
 
-      ws.marketDataStore.setAccountMode(determinedMode, ws.poService.getSessionGeneration());
-
       if (result.success) {
-        res.json({
-          success: true,
-          ok: true,
-          state: result.state,
-          account: result.account,
-          balance: result.balance,
-          accountMode: result.accountMode,
-          isDemo: isDemoBool,
-          detectedModeFromPayload: preParse.detectedModeFromPayload,
-          diagnostics: result.diagnostics || ws.poService.getDiagnostics(),
-          generation: result.generation,
-          connectionId: result.connectionId,
-        });
+        res.json(result);
       } else {
         res.status(200).json({
           success: false,
@@ -697,7 +1195,8 @@ async function startServer() {
           state: result.state || 'CONNECTION_ERROR',
           error: result.error || 'Connection failed',
           errorCode: result.errorCode || 'UNKNOWN_ERROR',
-          diagnostics: result.diagnostics || ws.poService.getDiagnostics(),
+          connection: result.connection,
+          diagnostics: result.diagnostics || ws.getDiagnosticsWithSimulation(),
           generation: result.generation,
         });
       }
@@ -708,83 +1207,100 @@ async function startServer() {
         ok: false,
         error: err?.message || 'Internal connection error',
         errorCode: 'UNKNOWN_ERROR',
-        diagnostics: ws.poService.getDiagnostics(),
+        diagnostics: ws.getDiagnosticsWithSimulation(),
       });
     }
   });
 
   app.post('/api/account/switch-mode', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
-    const { mode } = req.body;
-    if (mode !== 'REAL') {
-      res.status(400).json({
-        success: false,
-        error: 'تم إيقاف الحساب التجريبي (DEMO). المنصة تعمل بالحساب الحقيقي (REAL) فقط.',
-        errorCode: 'DEMO_DISABLED',
-      });
-      return;
-    }
-    ws.poService.switchAccountMode('REAL');
-    ws.marketDataStore.setAccountMode('REAL', ws.poService.getSessionGeneration());
+    const targetMode: 'REAL' = 'REAL';
+    ws.poService.switchAccountMode(targetMode);
+    ws.marketDataStore.setAccountMode(targetMode, ws.poService.getSessionGeneration());
     res.json({
       success: true,
-      mode: 'REAL',
-      diagnostics: ws.poService.getDiagnostics(),
+      mode: targetMode,
+      diagnostics: ws.getDiagnosticsWithSimulation(),
     });
   });
 
   app.post('/api/account/balance/refresh', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res, { skipRestore: true });
+    if (!resolved) return;
+    const { ws, firebaseIdToken } = resolved;
 
-    ws.poService.requestBalance();
+    const balRes = await userSsdConnectionService.fetchUserBalance(ws.userId, {
+      userEmail: ws.userEmail,
+      firebaseIdToken,
+    });
+    if (!balRes.ok) {
+      return res.status(balRes.statusCode).json({
+        success: false,
+        ok: false,
+        errorCode: balRes.errorCode,
+        error: balRes.error,
+        balance: null,
+        diagnostics: balRes.diagnostics || ws.getDiagnosticsWithSimulation(),
+      });
+    }
     res.json({
       success: true,
-      message: 'Balance update request dispatched to Pocket Option',
-      diagnostics: ws.poService.getDiagnostics(),
+      ok: true,
+      balance: balRes.balance,
+      accountType: balRes.accountType || 'REAL',
+      connection: balRes.connection,
+      message: 'Verified live balance updated',
+      diagnostics: ws.getDiagnosticsWithSimulation(),
     });
   });
 
   app.post('/api/account/disconnect', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res, { skipRestore: true });
+    if (!resolved) return;
+    const { ws, firebaseIdToken } = resolved;
 
-    ws.autoTraderEngine.stop();
-    ws.poService.disconnect();
+    const result = await userSsdConnectionService.disconnectUserSsd(ws.userId, {
+      deleteRecord: Boolean(req.body?.deleteRecord),
+      firebaseIdToken,
+    });
     res.json({
       success: true,
       message: 'Account session disconnected and cleared',
-      diagnostics: ws.poService.getDiagnostics(),
+      connection: result.connection,
+      diagnostics: ws.getDiagnosticsWithSimulation(),
     });
   });
 
   app.post('/api/reconnect', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     ws.poService.reconnectExplicit();
     res.json({
       success: true,
       message: 'Reconnection evaluation initiated',
-      diagnostics: ws.poService.getDiagnostics(),
+      diagnostics: ws.getDiagnosticsWithSimulation(),
     });
   });
 
-  // Real Pocket Option Deal & Order Execution Routes (strictly per user)
+  // Isolated Per-User Live Order Routes
   app.get('/api/orders', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
-      const activeDeals = ws.poService.getActiveDeals();
-      const history = ws.poService.getDealsHistory();
+      const orders = ws.getSimulatedOrders();
       res.json({
         success: true,
-        activeDeals,
-        history,
-        total: activeDeals.length + history.length,
+        activeDeals: orders.activeDeals,
+        history: orders.history,
+        total: orders.total,
+        accountType: ws.poService.getAccountMode(),
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Error fetching orders' });
@@ -792,31 +1308,13 @@ async function startServer() {
   });
 
   app.post('/api/orders', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       const { symbol, asset, amount, action, side, time, duration, strategyName, reasons, confluenceScore } = req.body;
       const targetAsset = asset || symbol || ws.poService.getActiveAsset();
-
-      const rawAmount = Number(amount);
-      if (isNaN(rawAmount) || rawAmount < 1.0 || rawAmount > 1000.0) {
-        return res.status(400).json({
-          success: false,
-          error: 'مبلغ الصفقة يجب أن يكون بين 1.00$ و 1,000.00$.',
-        });
-      }
-
-      const targetAmount = Math.round(rawAmount * 100) / 100;
-
-      const currentBalance = ws.poService.getDiagnostics()?.account?.balance;
-      if (typeof currentBalance === 'number' && currentBalance > 0 && targetAmount > currentBalance) {
-        return res.status(400).json({
-          success: false,
-          error: `الرصيد المتاح ($${currentBalance.toFixed(2)}) غير كافٍ لفتح صفقة بمبلغ $${targetAmount.toFixed(2)}.`,
-        });
-      }
-
       const rawAction = String(action || side || 'call').toLowerCase();
       const targetAction: 'call' | 'put' =
         rawAction === 'sell' || rawAction === 'put' || rawAction === 'down' ? 'put' : 'call';
@@ -824,7 +1322,7 @@ async function startServer() {
 
       const result = await ws.poService.openDeal({
         asset: targetAsset,
-        amount: targetAmount,
+        amount: Number(amount),
         action: targetAction,
         time: targetTime,
         strategyName: strategyName || 'توافق الاستراتيجيات (Confluence Matrix)',
@@ -833,17 +1331,18 @@ async function startServer() {
       });
 
       if (result.success) {
-        ws.broadcastSSE('deal_opened', result.deal);
         res.json({
           success: true,
           deal: result.deal,
-          message: 'تم فتح الصفقة بنجاح على منصة Pocket Option',
+          message: 'تم فتح الصفقة بنجاح',
           requestId: result.requestId,
+          accountType: ws.poService.getAccountMode(),
         });
       } else {
         res.status(400).json({
           success: false,
-          error: result.error || 'فشل فتح الصفقة على المنصة',
+          errorCode: result.errorCode,
+          error: result.error || 'فشل فتح الصفقة',
           requestId: result.requestId,
         });
       }
@@ -858,8 +1357,9 @@ async function startServer() {
 
   // ==================== STEALTH AUTO-TRADER REST & CONTROL API (ISOLATED PER USER) ====================
   app.get('/api/autotrader/status', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       res.json({ success: true, ...ws.autoTraderEngine.getStatus() });
@@ -870,10 +1370,32 @@ async function startServer() {
   });
 
   app.post('/api/autotrader/start', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    if (!ws.poService.isConnected() || !ws.poService.isAuthVerified()) {
+      return res.status(400).json({
+        success: false,
+        errorCode: 'SSD_NOT_LINKED',
+        error: NO_SSD_MESSAGE,
+        message: NO_SSD_MESSAGE,
+        status: ws.autoTraderEngine.getStatus(),
+      });
+    }
 
     const config = { ...req.body, isDemo: false };
+    if (isTrendFollowingProStrategy(config.strategyId)) {
+      const stage1Msg = 'المرحلة 1: استراتيجية TREND FOLLOWING PRO مخصصة لتحليل الإشارات والاختبار التاريخي فقط ويُمنع تفعيل التداول التلقائي بالمال الحقيقي عليها حالياً.';
+      return res.status(403).json({
+        success: false,
+        stage1Blocked: true,
+        error: stage1Msg,
+        message: stage1Msg,
+        status: ws.autoTraderEngine.getStatus(),
+      });
+    }
+
     const result = ws.autoTraderEngine.start(config);
     const activeCfg = ws.autoTraderEngine.getStatus().config;
     const syncAsset = activeCfg.asset || ws.poService.getActiveAsset();
@@ -889,40 +1411,45 @@ async function startServer() {
   });
 
   app.post('/api/autotrader/stop', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     const result = ws.autoTraderEngine.stop();
     res.json({ ...result, status: ws.autoTraderEngine.getStatus() });
   });
 
   app.post('/api/autotrader/emergency-stop', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     const result = ws.autoTraderEngine.emergencyStop();
     res.json({ ...result, status: ws.autoTraderEngine.getStatus() });
   });
 
   app.post('/api/autotrader/clear-emergency', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     const result = ws.autoTraderEngine.clearEmergencyStop();
     res.json({ ...result, status: ws.autoTraderEngine.getStatus() });
   });
 
   app.post('/api/autotrader/test-connection', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     const testResult = ws.autoTraderEngine.testConnection();
     res.json({ success: testResult.ok, ...testResult });
   });
 
   app.post('/api/autotrader/save-settings', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     const result = ws.autoTraderEngine.saveSettings({ ...req.body, isDemo: false });
     const activeCfg = ws.autoTraderEngine.getStatus().config;
@@ -939,32 +1466,36 @@ async function startServer() {
   });
 
   app.post('/api/autotrader/reset-pnl', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     const result = ws.autoTraderEngine.resetPnL();
     res.json({ ...result, status: ws.autoTraderEngine.getStatus() });
   });
 
   app.post('/api/autotrader/clear-trades', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     const result = ws.autoTraderEngine.clearTradeList();
     res.json({ ...result, status: ws.autoTraderEngine.getStatus() });
   });
 
   app.post('/api/autotrader/clear-logs', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     const result = ws.autoTraderEngine.clearLogs();
     res.json({ ...result, status: ws.autoTraderEngine.getStatus() });
   });
 
   app.post('/api/autotrader/backtest', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       const { strategyId, asset, timeframe, stake, payoutRatio } = req.body;
@@ -977,6 +1508,27 @@ async function startServer() {
       }
       if (candles.length === 0) {
         candles = ws.candleBuilder.getCandles(targetAsset, targetTf);
+      }
+
+      if (isTrendFollowingProStrategy(strategyId)) {
+        const closedOnly = candles.filter((c) => c.isClosed !== false);
+        const { htfCandles, htfTimeframe } = getHtfClosedCandlesForPython(ws, targetAsset, targetTf);
+        const btRes = await pythonStrategyBridge.backtestAsync({
+          asset: targetAsset,
+          timeframe: targetTf,
+          candles: closedOnly,
+          stake: stake ? Number(stake) : 10,
+          payoutRatio: payoutRatio ? Number(payoutRatio) : 0.88,
+          htfCandles,
+          htfTimeframe,
+        });
+        if (!btRes.ok) {
+          return res.status(500).json({
+            success: false,
+            error: btRes.error || 'فشل تشغيل محرك الاختبار التاريخي في Python.',
+          });
+        }
+        return res.json({ success: true, engine: 'python', report: btRes.report });
       }
 
       const report = ws.autoTraderEngine.runBacktest(
@@ -994,18 +1546,20 @@ async function startServer() {
   });
 
   app.get('/api/positions', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
-    res.json(ws.poService.getActiveDeals());
+    res.json(ws.getSimulatedOrders().activeDeals);
   });
 
   // ==============================================================
   // SBAA STRATEGY ENGINE API (ISOLATED PER USER)
   // ==============================================================
   app.get('/api/sbaa/status', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       res.json(ws.sbaaEngine.getStatus());
@@ -1015,8 +1569,9 @@ async function startServer() {
   });
 
   app.get('/api/sbaa/logs', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       const limit = Number(req.query.limit) || 100;
@@ -1027,8 +1582,9 @@ async function startServer() {
   });
 
   app.post('/api/sbaa/config', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       ws.sbaaEngine.updateConfig(req.body);
@@ -1039,8 +1595,9 @@ async function startServer() {
   });
 
   app.post('/api/sbaa/toggle', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       const { autoDemoExecution, enabled } = req.body;
@@ -1055,8 +1612,9 @@ async function startServer() {
   });
 
   app.post('/api/sbaa/reset-stats', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       ws.sbaaEngine.resetStats();
@@ -1067,8 +1625,9 @@ async function startServer() {
   });
 
   app.post('/api/sbaa/clear-logs', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       ws.sbaaEngine.clearLogs();
@@ -1079,8 +1638,9 @@ async function startServer() {
   });
 
   app.post('/api/sbaa/analyze', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     try {
       const { asset, timeframe, candles } = req.body;
@@ -1090,6 +1650,318 @@ async function startServer() {
       res.json({ success: true, result, status: ws.sbaaEngine.getStatus() });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'SBAA analysis failed' });
+    }
+  });
+
+  app.get('/api/sbaa/audit/status', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    try {
+      const targetAsset = typeof req.query.asset === 'string' && req.query.asset.trim()
+        ? req.query.asset.trim()
+        : ws.poService.getActiveAsset();
+      const targetTf = Number(req.query.timeframe) || ws.poService.getTimeframe() || 60;
+      const report = SbaaAuditService.getStatusReport(
+        ws.marketDataStore,
+        ws.candleBuilder,
+        ws.sbaaEngine,
+        targetAsset,
+        targetTf
+      );
+      res.json({ success: true, ...report });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'SBAA audit status failed' });
+    }
+  });
+
+  app.post('/api/sbaa/audit/run-tests', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    try {
+      const targetAsset = typeof req.body?.asset === 'string' && req.body.asset.trim()
+        ? req.body.asset.trim()
+        : ws.poService.getActiveAsset();
+      const targetTf = Number(req.body?.timeframe) || ws.poService.getTimeframe() || 60;
+      const results = SbaaAuditService.runSelfTests(
+        ws.marketDataStore,
+        ws.candleBuilder,
+        targetAsset,
+        targetTf
+      );
+      res.json({ success: true, ...results });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'SBAA self-tests failed' });
+    }
+  });
+
+  app.post('/api/sbaa/audit/backtest', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    try {
+      const targetAsset = typeof req.body?.asset === 'string' && req.body.asset.trim()
+        ? req.body.asset.trim()
+        : ws.poService.getActiveAsset();
+      const targetTf = Number(req.body?.timeframe) || ws.poService.getTimeframe() || 60;
+      const stepLimit = typeof req.body?.stepLimit === 'number' ? req.body.stepLimit : undefined;
+      const faultInjection = req.body?.faultInjection || 'none';
+      const result = SbaaAuditService.runEducationalBacktest(ws.marketDataStore, ws.candleBuilder, {
+        asset: targetAsset,
+        timeframe: targetTf,
+        stepLimit,
+        faultInjection,
+      });
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'SBAA educational backtest failed' });
+    }
+  });
+
+  app.get('/api/sbaa/quant-selection', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+    const userId = ws.userId;
+
+    try {
+      const targetAsset =
+        typeof req.query.asset === 'string' && req.query.asset.trim()
+          ? req.query.asset.trim()
+          : ws.poService.getActiveAsset();
+      const targetTf = Number(req.query.timeframe) || ws.poService.getTimeframe() || 60;
+      const includePython = req.query.includePython === '1' || req.query.includePython === 'true';
+      const useFixture = req.query.useFixture === '1' || req.query.useFixture === 'true';
+
+      const storeClosed = ws.marketDataStore.getClosedCandlesFor(targetAsset, targetTf);
+      const cbClosed = ws.candleBuilder.getClosedCandles(targetAsset, targetTf);
+      let candles = storeClosed.length > 0 ? storeClosed : cbClosed;
+      let dataOrigin: 'LIVE_BROKER_STORE' | 'CANDLE_BUILDER' | 'HISTORICAL_FIXTURE' | 'EMPTY' =
+        storeClosed.length > 0 ? 'LIVE_BROKER_STORE' : cbClosed.length > 0 ? 'CANDLE_BUILDER' : 'EMPTY';
+      let dataOriginLabel =
+        storeClosed.length > 0
+          ? `Pocket Option Live Feed (${targetAsset})`
+          : cbClosed.length > 0
+          ? `CandleBuilder Buffer (${targetAsset})`
+          : `No live closed candles yet (${targetAsset})`;
+
+      if (candles.length < 120 && useFixture) {
+        try {
+          const fixturePath = path.resolve(process.cwd(), 'tests', 'fixtures', 'eurusd_otc_5s_fixture.json');
+          const parsed = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
+          if (Array.isArray(parsed?.candles) && parsed.candles.length > 0) {
+            candles = parsed.candles;
+            dataOrigin = 'HISTORICAL_FIXTURE';
+            dataOriginLabel = 'Verified Historical Fixture (tests/fixtures/eurusd_otc_5s_fixture.json)';
+          }
+        } catch {}
+      }
+
+      const report = ws.sbaaEngine.getQuantSelectionReport(targetAsset, targetTf, candles, {
+        includePythonTrendPro: includePython,
+        persistLog: false,
+      });
+      const logs = QuantStrategySelector.getDecisionLogs(userId, 20);
+
+      res.json({
+        success: true,
+        dataOrigin,
+        dataOriginLabel,
+        report,
+        logs,
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Quant strategy selection check failed' });
+    }
+  });
+
+  app.post('/api/sbaa/quant-selection/evaluate', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+    const userId = ws.userId;
+
+    try {
+      const targetAsset =
+        typeof req.body?.asset === 'string' && req.body.asset.trim()
+          ? req.body.asset.trim()
+          : ws.poService.getActiveAsset();
+      const targetTf = Number(req.body?.timeframe) || ws.poService.getTimeframe() || 60;
+      const includePythonTrendPro = Boolean(req.body?.includePythonTrendPro ?? true);
+      const minCandles = typeof req.body?.minCandles === 'number' ? req.body.minCandles : undefined;
+      const useFixture = Boolean(req.body?.useFixture);
+
+      let candles = Array.isArray(req.body?.candles) ? req.body.candles : null;
+      let dataOrigin = candles ? 'REQUEST_PAYLOAD' : 'EMPTY';
+      let dataOriginLabel = candles ? `Custom Payload (${candles.length} bars)` : `No live closed candles yet (${targetAsset})`;
+
+      if (!candles) {
+        const storeClosed = ws.marketDataStore.getClosedCandlesFor(targetAsset, targetTf);
+        const cbClosed = ws.candleBuilder.getClosedCandles(targetAsset, targetTf);
+        if (storeClosed.length > 0) {
+          candles = storeClosed;
+          dataOrigin = 'LIVE_BROKER_STORE';
+          dataOriginLabel = `Pocket Option Live Feed (${targetAsset})`;
+        } else if (cbClosed.length > 0) {
+          candles = cbClosed;
+          dataOrigin = 'CANDLE_BUILDER';
+          dataOriginLabel = `CandleBuilder Buffer (${targetAsset})`;
+        } else if (useFixture) {
+          const fixturePath = path.resolve(process.cwd(), 'tests', 'fixtures', 'eurusd_otc_5s_fixture.json');
+          const parsed = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
+          candles = Array.isArray(parsed?.candles) ? parsed.candles : [];
+          dataOrigin = 'HISTORICAL_FIXTURE';
+          dataOriginLabel = 'Verified Historical Fixture (tests/fixtures/eurusd_otc_5s_fixture.json)';
+        } else {
+          candles = [];
+        }
+      }
+
+      const report = ws.sbaaEngine.getQuantSelectionReport(targetAsset, targetTf, candles, {
+        includePythonTrendPro,
+        persistLog: true,
+        minCandles,
+      });
+      const logs = QuantStrategySelector.getDecisionLogs(userId, 20);
+
+      res.json({
+        success: true,
+        dataOrigin,
+        dataOriginLabel,
+        report,
+        logs,
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Quant selection evaluation failed' });
+    }
+  });
+
+  app.get('/api/sbaa/quant-selection/logs', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+    const userId = ws.userId;
+
+    try {
+      const limit = Math.min(120, Math.max(1, Number(req.query.limit) || 30));
+      const logs = QuantStrategySelector.getDecisionLogs(userId, limit);
+      res.json({ success: true, logs });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to read quant decision logs' });
+    }
+  });
+
+  // ==================== SBAA BOOKMAP PRO (GLOBAL FOREX ONLY, PER-USER ISOLATED) ====================
+  app.get('/api/bookmap/state', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    try {
+      const activeOnly = req.query.activeOnly === '1' || req.query.activeOnly === 'true';
+      if (activeOnly) {
+        const liveState = await ws.bookmapService.getActiveLiveState();
+        res.json(liveState);
+        return;
+      }
+      const force = req.query.refresh === '1' || req.query.refresh === 'true';
+      const state = await ws.bookmapService.getState(force);
+      res.json(state);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Bookmap state failed' });
+    }
+  });
+
+  app.post('/api/bookmap/subscribe', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    try {
+      const { activePair, monitoredPairs, timeframe, externalL2Enabled } = req.body || {};
+      const patch: Record<string, any> = {};
+      if (typeof activePair === 'string' && activePair.trim()) {
+        if (activePair.toLowerCase().includes('otc')) {
+          return res.status(400).json({
+            success: false,
+            error: 'Bookmap strictly excludes OTC pairs. Select a Global Forex pair.',
+          });
+        }
+        patch.activePair = activePair.trim();
+      }
+      if (Array.isArray(monitoredPairs)) {
+        patch.monitoredPairs = monitoredPairs;
+      }
+      if (timeframe !== undefined) {
+        patch.timeframe = Number(timeframe);
+      }
+      if (typeof externalL2Enabled === 'boolean') {
+        patch.externalL2Enabled = externalL2Enabled;
+      }
+      ws.bookmapService.saveSettings(patch);
+      const state = await ws.bookmapService.getState(true);
+      res.json(state);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Bookmap subscribe failed' });
+    }
+  });
+
+  app.post('/api/bookmap/refresh', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    try {
+      const state = await ws.bookmapService.getState(true);
+      res.json(state);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Bookmap refresh failed' });
+    }
+  });
+
+  app.post('/api/bookmap/settings', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    try {
+      const updated = ws.bookmapService.saveSettings(req.body || {});
+      res.json({ success: true, settings: updated });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to save Bookmap settings' });
+    }
+  });
+
+  app.get('/api/bookmap/autotrader-check', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    try {
+      const asset = String(req.query.asset || ws.bookmapService.getSettings().activePair || 'EURUSD');
+      const tf = Number(req.query.timeframe || ws.bookmapService.getSettings().timeframe || 60);
+      const evalRes = await ws.bookmapService.evaluateForAutoTrader(asset, tf);
+      res.json({ success: true, asset, timeframe: tf, evaluation: evalRes });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Bookmap auto-trader check failed' });
+    }
+  });
+
+  app.get('/api/bookmap/audit', async (req: Request, res: Response) => {
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
+
+    try {
+      const force = req.query.refresh === '1' || req.query.refresh === 'true';
+      const report = await ws.bookmapService.getAuditReport(force);
+      res.json(report);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Bookmap audit report failed' });
     }
   });
 
@@ -1234,8 +2106,9 @@ async function startServer() {
 
   // Server-Sent Events Live Stream (strictly isolated per authenticated user workspace)
   app.get('/api/live', async (req: Request, res: Response) => {
-    const ws = await resolveUserWorkspace(req, res);
-    if (!ws) return;
+    const resolved = await resolveUserWorkspace(req, res);
+    if (!resolved) return;
+    const { ws } = resolved;
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -1259,13 +2132,13 @@ async function startServer() {
 
     res.write(
       `event: init\ndata: ${JSON.stringify({
-        diagnostics: { ...ws.poService.getDiagnostics(), ...ws.marketDataStore.getDiagnostics() },
+        diagnostics: { ...ws.getDiagnosticsWithSimulation(), ...ws.marketDataStore.getDiagnostics() },
         candles,
         signal,
         indicators,
         performance,
         positions: ws.sabaaService.getPositions(),
-        orders: ws.sabaaService.getOrders(),
+        orders: ws.getSimulatedOrders().activeDeals,
         strategySettings: ws.strategyEngine.getSettings(),
         activeAsset: asset,
         timeframe,
@@ -1288,23 +2161,33 @@ async function startServer() {
   });
 
   // Vite middleware for development vs static build in production
-  if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+  if (options?.enableVite !== false) {
+    if (process.env.NODE_ENV !== 'production') {
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distPath = path.join(process.cwd(), 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (_req: Request, res: Response) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
   }
 
+  return app;
+}
+
+async function startServer() {
+  const PORT = 3000;
+  const app = await createServerApp({ enableVite: true });
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Pocket Option Signal Engine server running on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer();
+if (process.env.DISABLE_SERVER_LISTEN !== '1') {
+  startServer();
+}

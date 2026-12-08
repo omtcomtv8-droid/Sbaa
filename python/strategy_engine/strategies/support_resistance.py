@@ -87,34 +87,62 @@ class SupportResistanceStrategy(BaseStrategy):
                 strategy_version=self.version
             )
 
-        # أقرب دعم وأقرب مقاومة
+        # أقرب دعم وأقرب مقاومة بدون مستويات وهمية متطرفة
         valid_supports = [s for s in swing_lows if s < curr_price]
         valid_resistances = [r for r in swing_highs if r > curr_price]
 
-        nearest_support = max(valid_supports) if valid_supports else min(swing_lows)
-        nearest_res = min(valid_resistances) if valid_resistances else max(swing_highs)
+        nearest_support = max(valid_supports) if valid_supports else None
+        nearest_res = min(valid_resistances) if valid_resistances else None
 
         # فحص عدد ملامسات المنطقة (Cluster strength)
-        sup_touches = sum(1 for s in swing_lows if abs(s - nearest_support) <= nearest_support * self.zone_tolerance)
-        res_touches = sum(1 for r in swing_highs if abs(r - nearest_res) <= nearest_res * self.zone_tolerance)
+        sup_touches = (
+            sum(1 for s in swing_lows if abs(s - nearest_support) <= nearest_support * self.zone_tolerance)
+            if nearest_support is not None else 0
+        )
+        res_touches = (
+            sum(1 for r in swing_highs if abs(r - nearest_res) <= nearest_res * self.zone_tolerance)
+            if nearest_res is not None else 0
+        )
 
         indicators = {
             "current_price": curr_price,
-            "nearest_support": round(nearest_support, 5),
-            "nearest_resistance": round(nearest_res, 5),
+            "nearest_support": round(nearest_support, 5) if nearest_support is not None else None,
+            "nearest_resistance": round(nearest_res, 5) if nearest_res is not None else None,
             "support_touches": sup_touches,
             "resistance_touches": res_touches
         }
 
-        # شرط ارتداد الدعم (Support Bounce)
-        dist_to_sup = abs(curr_c.low - nearest_support) / curr_price
-        is_at_support = dist_to_sup <= self.zone_tolerance
-        is_bull_candle = curr_c.close > curr_c.open and curr_c.close > prev_c.close
+        bar_range = max(1e-8, curr_c.high - curr_c.low)
+        body = abs(curr_c.close - curr_c.open)
+        body_ratio = body / bar_range
+        lower_wick = min(curr_c.open, curr_c.close) - curr_c.low
+        upper_wick = curr_c.high - max(curr_c.open, curr_c.close)
 
-        # شرط ارتداد المقاومة (Resistance Rejection)
-        dist_to_res = abs(curr_c.high - nearest_res) / curr_price
-        is_at_res = dist_to_res <= self.zone_tolerance
-        is_bear_candle = curr_c.close < curr_c.open and curr_c.close < prev_c.close
+        # شرط ارتداد الدعم (Support Bounce) مع فحص عدم الكسر
+        is_at_support = (
+            nearest_support is not None and
+            abs(curr_c.low - nearest_support) / curr_price <= self.zone_tolerance and
+            curr_c.close > nearest_support
+        )
+        is_bull_candle = (
+            curr_c.close > curr_c.open and
+            curr_c.close > prev_c.close and
+            body_ratio >= 0.35 and
+            (lower_wick >= body * 0.45 or curr_c.close > prev_c.high)
+        )
+
+        # شرط ارتداد المقاومة (Resistance Rejection) مع فحص عدم الاختراق
+        is_at_res = (
+            nearest_res is not None and
+            abs(curr_c.high - nearest_res) / curr_price <= self.zone_tolerance and
+            curr_c.close < nearest_res
+        )
+        is_bear_candle = (
+            curr_c.close < curr_c.open and
+            curr_c.close < prev_c.close and
+            body_ratio >= 0.35 and
+            (upper_wick >= body * 0.45 or curr_c.close < prev_c.low)
+        )
 
         # 1. إشارة شراء عند دعم قوي (على الأقل ملامستان)
         if is_at_support and is_bull_candle:

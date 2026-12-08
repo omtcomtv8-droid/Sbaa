@@ -106,14 +106,16 @@ export class MultiConfluenceStrategy {
     const bullFactors = [emaBull, macdBull, rsiBull, stochBull, bbBull, adxBull].filter(Boolean).length;
     const bearFactors = [emaBear, macdBear, rsiBear, stochBear, bbBear, adxBear].filter(Boolean).length;
 
-    const isBullCandle = last.close > last.open;
-    const isBearCandle = last.close < last.open;
+    const barRange = Math.max(1e-8, last.high - last.low);
+    const bodyRatio = Math.abs(last.close - last.open) / barRange;
+    const isBullCandle = last.close > last.open && bodyRatio >= 0.35;
+    const isBearCandle = last.close < last.open && bodyRatio >= 0.35;
 
-    const bullGate = bullFactors >= 4 && isBullCandle;
-    const bearGate = bearFactors >= 4 && isBearCandle;
+    const bullGate = (bullFactors >= 5 || (bullFactors >= 4 && bearFactors === 0)) && isBullCandle;
+    const bearGate = (bearFactors >= 5 || (bearFactors >= 4 && bullFactors === 0)) && isBearCandle;
 
     const bullishConditions: StrategyCondition[] = [
-      { id: 'mc_bull_gate', name: `>= 4/6 Bullish Factors (${bullFactors}/6) & Bullish Close`, satisfied: bullGate, weight: 16, isMandatory: true },
+      { id: 'mc_bull_gate', name: `>= 4-5/6 Bullish Factors (${bullFactors}/6) & Solid Bullish Close`, satisfied: bullGate, weight: 16, isMandatory: true },
       { id: 'mc_ema_bull', name: `EMA9 (${ema9.toFixed(5)}) > EMA21 (${ema21.toFixed(5)}) & Price > EMA9`, satisfied: emaBull, weight: 14 },
       { id: 'mc_macd_bull', name: `MACD (${macd.macd.toFixed(5)}) > Signal & Positive Histogram`, satisfied: macdBull, weight: 14 },
       { id: 'mc_rsi_bull', name: `RSI (${rsi.toFixed(1)}) in Bullish Zone (52-75)`, satisfied: rsiBull, weight: 14 },
@@ -123,7 +125,7 @@ export class MultiConfluenceStrategy {
     ];
 
     const bearishConditions: StrategyCondition[] = [
-      { id: 'mc_bear_gate', name: `>= 4/6 Bearish Factors (${bearFactors}/6) & Bearish Close`, satisfied: bearGate, weight: 16, isMandatory: true },
+      { id: 'mc_bear_gate', name: `>= 4-5/6 Bearish Factors (${bearFactors}/6) & Solid Bearish Close`, satisfied: bearGate, weight: 16, isMandatory: true },
       { id: 'mc_ema_bear', name: `EMA9 (${ema9.toFixed(5)}) < EMA21 (${ema21.toFixed(5)}) & Price < EMA9`, satisfied: emaBear, weight: 14 },
       { id: 'mc_macd_bear', name: `MACD (${macd.macd.toFixed(5)}) < Signal & Negative Histogram`, satisfied: macdBear, weight: 14 },
       { id: 'mc_rsi_bear', name: `RSI (${rsi.toFixed(1)}) in Bearish Zone (25-48)`, satisfied: rsiBear, weight: 14 },
@@ -135,7 +137,7 @@ export class MultiConfluenceStrategy {
     const bullishScore = bullishConditions.reduce((acc, c) => acc + (c.satisfied ? c.weight : 0), 0);
     const bearishScore = bearishConditions.reduce((acc, c) => acc + (c.satisfied ? c.weight : 0), 0);
 
-    if (bullGate && bullishScore >= 72 && bullishScore > bearishScore + 15) {
+    if (bullGate && bullishScore >= 72 && bullishScore > bearishScore + 20) {
       return {
         strategyId: 'multi_confluence',
         strategyName: 'Multi-Confluence Engine',
@@ -156,7 +158,7 @@ export class MultiConfluenceStrategy {
       };
     }
 
-    if (bearGate && bearishScore >= 72 && bearishScore > bullishScore + 15) {
+    if (bearGate && bearishScore >= 72 && bearishScore > bullishScore + 20) {
       return {
         strategyId: 'multi_confluence',
         strategyName: 'Multi-Confluence Engine',

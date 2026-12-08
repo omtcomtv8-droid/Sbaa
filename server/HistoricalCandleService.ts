@@ -154,7 +154,8 @@ export class HistoricalCandleService {
       const high = parseFloat(item[2]);
       const low = parseFloat(item[3]);
       const close = parseFloat(item[4]);
-      const volume = parseFloat(item[5]) || 1;
+      const rawVol = parseFloat(item[5]);
+      const volume = Number.isFinite(rawVol) && rawVol > 0 ? rawVol : 0;
 
       const timeSec = Math.floor(openTimeMs / 1000);
 
@@ -234,7 +235,8 @@ export class HistoricalCandleService {
       const high = highs[i];
       const low = lows[i];
       const close = closes[i];
-      const volume = volumes[i] || 1;
+      const rawVol = Number(volumes[i]);
+      const volume = Number.isFinite(rawVol) && rawVol > 0 ? rawVol : 0;
 
       if (
         typeof open === 'number' &&

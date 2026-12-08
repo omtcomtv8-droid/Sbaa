@@ -97,7 +97,7 @@ class PocketOptionSessionStoreClass {
     authenticated: false,
     account: null,
     accountMode: 'UNKNOWN',
-    requestedMode: 'DEMO',
+    requestedMode: 'REAL',
     balance: null,
     balanceVerified: false,
     lastAccountUpdate: null,

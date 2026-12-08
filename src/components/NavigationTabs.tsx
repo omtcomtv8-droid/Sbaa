@@ -19,6 +19,8 @@ import {
   X,
   ChevronRight,
   Zap,
+  FlaskConical,
+  Flame,
 } from 'lucide-react';
 
 interface NavigationTabsProps {
@@ -115,6 +117,23 @@ export const NavigationTabs: React.FC<NavigationTabsProps> = ({
       ),
     },
     {
+      id: 'sbaa_audit',
+      label: isRTL ? 'مراقبة وتدقيق SBAA' : 'SBAA Audit & Lab',
+      sublabel: isRTL ? 'فحص الـ 26 والمختبر التعليمي' : '26 Modules · Causal Lab',
+      icon: <FlaskConical className="w-4 h-4 text-amber-400" />,
+    },
+    {
+      id: 'bookmap',
+      label: isRTL ? 'Bookmap الفوركس العالمي' : 'Bookmap FX Pro',
+      sublabel: isRTL ? 'محلل السيولة ودفتر الأوامر' : 'Global Forex Liquidity · No OTC',
+      icon: <Flame className="w-4 h-4 text-sky-400" />,
+      badge: (
+        <span className="text-[9px] px-1.5 py-0.5 rounded font-mono font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30">
+          FX L2
+        </span>
+      ),
+    },
+    {
       id: 'history',
       label: t('nav.history', 'History'),
       sublabel: t('nav.historySub', 'Audited Trade Records'),
@@ -141,9 +160,9 @@ export const NavigationTabs: React.FC<NavigationTabsProps> = ({
     },
     {
       id: 'account',
-      label: t('header.realAccount', 'Real Account'),
-      sublabel: 'REAL LIVE',
-      icon: <User className="w-4 h-4 text-emerald-400" />,
+      label: isRTL ? 'حساب التداول' : 'Trading Account',
+      sublabel: 'REAL LIVE SSD',
+      icon: <User className="w-4 h-4 text-amber-400" />,
     },
     {
       id: 'diagnostics',
@@ -191,8 +210,20 @@ export const NavigationTabs: React.FC<NavigationTabsProps> = ({
     {
       id: 'autotrader',
       label: isRTL ? 'التداول الآلي الخوارزمي' : 'Algorithmic Auto Trader',
-      desc: isRTL ? 'نظام تداول آلي حقيقي متكامل' : 'Quantitative Trading Engine',
+      desc: isRTL ? 'تداول آلي خوارزمي معزول' : 'Isolated Algorithmic Execution Engine',
       icon: <Zap className="w-5 h-5 text-emerald-400" />,
+    },
+    {
+      id: 'sbaa_audit',
+      label: isRTL ? 'مراقبة وتدقيق SBAA' : 'SBAA Audit & Lab',
+      desc: isRTL ? 'تدقيق الـ 26 عنصراً ومختبر الاختبار التاريخي' : '26-Module Parity & Educational Backtest Lab',
+      icon: <FlaskConical className="w-5 h-5 text-amber-400" />,
+    },
+    {
+      id: 'bookmap',
+      label: isRTL ? 'Bookmap الفوركس العالمي' : 'Bookmap FX Pro',
+      desc: isRTL ? 'تحليل السيولة ودفتر الأوامر (بدون OTC)' : 'Global Forex Orderflow & Liquidity (No OTC)',
+      icon: <Flame className="w-5 h-5 text-sky-400" />,
     },
     {
       id: 'indicators',
@@ -220,9 +251,9 @@ export const NavigationTabs: React.FC<NavigationTabsProps> = ({
     },
     {
       id: 'account',
-      label: t('header.realAccount', 'Real Account'),
-      desc: 'REAL LIVE Session',
-      icon: <User className="w-5 h-5 text-emerald-400" />,
+      label: isRTL ? 'حساب التداول' : 'Trading Account',
+      desc: 'REAL LIVE SSD Session',
+      icon: <User className="w-5 h-5 text-amber-400" />,
     },
     {
       id: 'diagnostics',

@@ -9,6 +9,7 @@ import os
 import sys
 import unittest
 
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../python')))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../python/strategy_engine')))
 
 from base_strategy import Candle, DecisionType
@@ -103,6 +104,61 @@ class TestPythonStrategies(unittest.TestCase):
         self.assertIsInstance(res.win_rate, float)
         self.assertIsInstance(res.max_drawdown_percent, float)
         self.assertGreaterEqual(res.total_trades, 0)
+        self.assertEqual(res.winning_trades + res.losing_trades + res.draw_trades, res.total_trades)
+
+    def test_backtester_excludes_draw_from_win_rate_and_losses(self):
+        strat = EmaTrendStrategy()
+        candles = generate_mock_candles(240, trend="bullish")
+        # Force bar 221 to tie bar 220 close so any trade entered at 220 settles as DRAW
+        for i in range(220, len(candles), 2):
+            if i + 1 < len(candles):
+                tie = candles[i].close
+                candles[i + 1] = Candle(
+                    timestamp=candles[i + 1].timestamp,
+                    open=round(tie - 0.0001, 5),
+                    high=round(tie + 0.0001, 5),
+                    low=round(tie - 0.0002, 5),
+                    close=tie,
+                )
+        bt = StrategyBacktester(strategy=strat, initial_balance=500.0, stake_per_trade=10.0)
+        res = bt.run(candles)
+        self.assertEqual(res.winning_trades + res.losing_trades + res.draw_trades, res.total_trades)
+        decisive = res.winning_trades + res.losing_trades
+        expected_wr = round((res.winning_trades / decisive) * 100.0, 2) if decisive > 0 else 0.0
+        self.assertEqual(res.win_rate, expected_wr)
+
+    def test_engine_backtest_rejects_corrupt_candles_and_strict_registry(self):
+        from engine import TradingEngine
+        from indicator_engine import calculate_adx
+
+        eng = TradingEngine()
+        # Registry must reject unknown/ambiguous IDs instead of silently picking first partial substring
+        self.assertIsNone(eng.registry.get("totally_unknown_strategy"))
+        self.assertIsNotNone(eng.registry.get("ema_trend"))
+        self.assertIsNotNone(eng.registry.get("smc"))
+
+        candles = generate_mock_candles(80, trend="bullish")
+        corrupt_dicts = [
+            {
+                "time": c.timestamp,
+                "open": 1.1 if i == 40 else c.open,
+                "high": 1.09 if i == 40 else c.high,
+                "low": 1.11 if i == 40 else c.low,
+                "close": 1.1 if i == 40 else c.close,
+            }
+            for i, c in enumerate(candles)
+        ]
+        report = eng.backtest("ema_trend", corrupt_dicts)
+        self.assertTrue(report.get("rejected_invalid_data"))
+        self.assertEqual(report.get("total_trades"), 0)
+
+        # Dead-flat chop must not yield inflated ADX trend reading
+        flat_candles = []
+        for i in range(50):
+            flat_candles.append({"time": 1700000000 + i * 60, "open": 1.09, "high": 1.09, "low": 1.09, "close": 1.09})
+        adx = calculate_adx(flat_candles, 14)
+        self.assertIsNotNone(adx)
+        self.assertLess(adx["adx"], 5.0)
 
 
 if __name__ == "__main__":

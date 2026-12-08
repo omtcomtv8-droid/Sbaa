@@ -28,7 +28,7 @@ export class SbaaRiskGuardian {
   }
 
   /**
-   * Pre-trade validation enforcing Section 9 simulation risk boundaries.
+   * Pre-trade validation enforcing Section 9 risk boundaries across REAL and DEMO sessions.
    */
   public validateTradeExecution(params: {
     amount: number;
@@ -36,17 +36,7 @@ export class SbaaRiskGuardian {
     candleTimestamp: number;
     isDemo: boolean;
   }): RiskCheckResult {
-    // 1. Mandatory Demo-Only Enforcement
-    if (!params.isDemo) {
-      return {
-        allowed: false,
-        reasonAr: 'حظر أمني: محرك استراتيجية سبع مبرمج للتنفيذ على البيئة التجريبية (Demo) أو Paper Trading فقط.',
-        reasonEn: 'Security block: SBAA Engine operates strictly on Demo or Paper Trading.',
-        isCircuitBreakerTripped: false,
-      };
-    }
-
-    // 2. Circuit Breaker check
+    // 1. Circuit Breaker check
     if (this.circuitBreakerTripped) {
       return {
         allowed: false,
@@ -56,10 +46,10 @@ export class SbaaRiskGuardian {
       };
     }
 
-    // 3. Daily Loss Limit Check
+    // 2. Daily Loss Limit Check
     if (this.dailyLoss >= this.config.maxDailyLoss) {
       this.circuitBreakerTripped = true;
-      this.circuitBreakerReason = `تم بلوغ الحد الأقصى للخسائر التجريبية اليومية (-$${this.config.maxDailyLoss.toFixed(2)})`;
+      this.circuitBreakerReason = `تم بلوغ الحد الأقصى للخسائر اليومية (-$${this.config.maxDailyLoss.toFixed(2)})`;
       return {
         allowed: false,
         reasonAr: `تجاوز حد الخسارة اليومي المسموح به (-$${this.config.maxDailyLoss.toFixed(2)}). تم إيقاف الدخول الآلي.`,

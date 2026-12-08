@@ -151,12 +151,44 @@ const STRATEGIES_LIST = [
     tag: 'SBAA PRO',
   },
   {
+    id: 'bookmap',
+    nameAr: 'Bookmap — توافق سيولة الفوركس العالمية (Global Forex Only)',
+    nameEn: 'Bookmap — Global Forex Orderflow Confluence',
+    descAr: 'خانة تداول آلي مخصصة لشروط Bookmap: تفتح الصفقات فقط على أزواج Forex العالمية (بدون OTC) عند توفر عمق L2 وتدفق صفقات منفذة فعلياً وتوافق السعر مع VWAP وPOC وDelta/CVD.',
+    descEn: 'Dedicated Bookmap execution slot: enters strictly on Non-OTC Global Forex pairs only when verified L2 Depth, Executed Delta/CVD, VWAP, and POC align.',
+    tag: 'Bookmap',
+  },
+  {
     id: 'auto',
     nameAr: 'الانتقاء الكمي التلقائي لأفضل استراتيجية',
     nameEn: 'Quant Auto-Select Strategy',
     descAr: 'محرك يختار تلقائياً وبشكل ديناميكي أقوى استراتيجية مؤهلة للسوق الحالي بدون تعارض اتجاهي',
     descEn: 'Dynamically selects the highest probability qualified strategy fitting the current market regime',
     tag: 'Quant Auto',
+  },
+  {
+    id: 'trend_following_pro',
+    nameAr: 'TREND FOLLOWING PRO – استراتيجية التداول مع الترند',
+    nameEn: 'TREND FOLLOWING PRO (Python Engine)',
+    descAr: 'محرك Python انتقائي يعتمد على EMA 50/200 ومؤشر ADX لعدم الدخول عكس الاتجاه العام مع انتظار تأكيد الشمعة والتصحيح.',
+    descEn: 'Selective Python trend engine combining EMA 50/200 alignment, ADX >= 20, and candle-confirmed pullback entries.',
+    tag: 'Python Pro',
+  },
+  {
+    id: 'turtle_pro',
+    nameAr: 'استراتيجية السلاحف الاحترافية — Richard Dennis Turtle Pro',
+    nameEn: 'Richard Dennis Turtle Trading Pro (S1/S2)',
+    descAr: 'نظام السلاحف الأصلي: اختراق قناة دونشيان S1 (20/10) مع فلتر Whipsaw + النظام الاحتياطي S2 (55/20) + مقياس التقلب N (ATR 20) ووقف 2N وتراكم هرمي +0.5N.',
+    descEn: 'Original Richard Dennis Turtle system: S1(20/10) with Whipsaw filter, S2(55/20) fail-safe, Wilder N ATR(20), 2N SL & +0.5N pyramiding up to 4 units.',
+    tag: 'Turtle Pro',
+  },
+  {
+    id: 'ptj_pro',
+    nameAr: 'استراتيجية بول تيودور جونز الاحترافية — Paul Tudor Jones PRO',
+    nameEn: 'Paul Tudor Jones PRO System (SMA200/EMA50)',
+    descAr: 'نظام التداول مع الاتجاه العام (SMA 200 + EMA 50) واقتناص الارتداد عبر RSI 50 وشموع الرفض، وقف خلف القمة/القاع + 0.2 ATR وأهداف 1R–5R وتتبع أرباح أحادي الاتجاه.',
+    descEn: 'Macro SMA 200 + EMA 50 pullback continuation, RSI 50 filter, 100-pt rule compliance score, Swing+ATR SL, 1R–5R targets & monotonic trailing stop.',
+    tag: 'PTJ Pro',
   },
   {
     id: 'confluence',
@@ -397,11 +429,13 @@ export const AutoTraderView: React.FC<AutoTraderViewProps> = ({
   currentAsset,
   currentTimeframe,
   accountBalance,
+  isDemoAccount: _propIsDemoAccount = false,
 }) => {
   const { isRTL } = useLanguage();
 
   const [activeTab, setActiveTab] = useState<'dashboard' | 'lab' | 'logs'>('dashboard');
   const [status, setStatus] = useState<AutoTraderStatus | null>(null);
+  const isDemoAccount = false;
   const [loading, setLoading] = useState<boolean>(true);
   const [actionLoading, setActionLoading] = useState<boolean>(false);
   const [toastMsg, setToastMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
@@ -434,6 +468,7 @@ export const AutoTraderView: React.FC<AutoTraderViewProps> = ({
   const [confirmClearTrades, setConfirmClearTrades] = useState<boolean>(false);
   const [clearingLogs, setClearingLogs] = useState<boolean>(false);
   const [confirmClearLogs, setConfirmClearLogs] = useState<boolean>(false);
+  const [bookmapCheck, setBookmapCheck] = useState<any>(null);
 
   const showToast = (type: 'success' | 'error' | 'info', text: string) => {
     setToastMsg({ type, text });
@@ -493,6 +528,31 @@ export const AutoTraderView: React.FC<AutoTraderViewProps> = ({
     const interval = setInterval(fetchStatus, 6000);
     return () => clearInterval(interval);
   }, []);
+
+  useEffect(() => {
+    if (selectedStrategy !== 'bookmap') {
+      setBookmapCheck(null);
+      return;
+    }
+    let cancelled = false;
+    const loadCheck = async () => {
+      try {
+        const res = await authFetch(
+          `/api/bookmap/autotrader-check?asset=${encodeURIComponent(currentAsset)}&timeframe=${botTimeframe || currentTimeframe || 60}`
+        );
+        if (res.ok) {
+          const data = await res.json();
+          if (!cancelled) setBookmapCheck(data?.evaluation || null);
+        }
+      } catch {}
+    };
+    void loadCheck();
+    const t = setInterval(loadCheck, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+    };
+  }, [selectedStrategy, currentAsset, botTimeframe, currentTimeframe]);
 
   const lastSyncedTf = useRef<number | null>(null);
   const lastSyncedAsset = useRef<string | null>(null);
@@ -775,7 +835,9 @@ export const AutoTraderView: React.FC<AutoTraderViewProps> = ({
                 <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-amber-300/90">
                   <span>{isRTL ? 'محرك التنفيذ الكمي' : 'Quant Execution Engine'}</span>
                   <span aria-hidden="true" className="text-white/25">·</span>
-                  <span className="text-emerald-400 font-semibold">REAL LIVE</span>
+                  <span className="font-semibold text-amber-300">
+                    REAL LIVE
+                  </span>
                   {isEmergency && (
                     <>
                       <span aria-hidden="true" className="text-white/25">·</span>
@@ -790,8 +852,8 @@ export const AutoTraderView: React.FC<AutoTraderViewProps> = ({
 
                 <p className="text-xs sm:text-sm text-slate-400 leading-relaxed max-w-2xl">
                   {isRTL
-                    ? 'نظام تداول آلي حقيقي متصل بمنصة Pocket Option مع حماية التعارض، إدارة المخاطر الدقيقة، ومحاكاة السلوك البشري.'
-                    : 'Autonomous real-account execution engine wired to Pocket Option with conflict guards, capital protection, and human-paced timing.'}
+                    ? 'نظام تداول آلي معزول بالكامل لكل مستخدم يعتمد على اتصاله الشخصي بمنصة Pocket Option ورصيده الفعلي المباشر.'
+                    : 'Isolated per-user algorithmic execution engine bound to your own Pocket Option SSD connection and live balance.'}
                 </p>
               </div>
             </div>
@@ -1072,10 +1134,21 @@ export const AutoTraderView: React.FC<AutoTraderViewProps> = ({
               </div>
 
               {/* Strategy Selection */}
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <label className="text-xs font-semibold text-slate-300 flex items-center justify-between">
                   <span>{isRTL ? 'الاستراتيجية المعتمدة' : 'Active Strategy'}</span>
-                  <span className="text-[10px] text-amber-300 font-mono">Real Signal Engine</span>
+                  <button
+                    type="button"
+                    disabled={isRunning}
+                    onClick={() => setSelectedStrategy('bookmap')}
+                    className={`px-2.5 py-1 rounded-md text-[10px] font-mono font-bold border transition-colors cursor-pointer disabled:opacity-50 ${
+                      selectedStrategy === 'bookmap'
+                        ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+                        : 'bg-[#050810] border-white/10 text-slate-300 hover:border-sky-400/40 hover:text-sky-300'
+                    }`}
+                  >
+                    Bookmap
+                  </button>
                 </label>
                 <select
                   value={selectedStrategy}
@@ -1092,6 +1165,47 @@ export const AutoTraderView: React.FC<AutoTraderViewProps> = ({
                 <p className="text-[11px] text-slate-400 leading-relaxed">
                   {STRATEGIES_LIST.find((s) => s.id === selectedStrategy)?.[isRTL ? 'descAr' : 'descEn']}
                 </p>
+
+                {selectedStrategy === 'bookmap' && (
+                  <div className="p-3.5 rounded-xl sabaa-well border border-sky-500/25 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-sky-300 font-mono">
+                        Bookmap · Global Forex Execution Gate
+                      </span>
+                      <span
+                        className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${
+                          bookmapCheck?.eligible
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                            : 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                        }`}
+                      >
+                        {bookmapCheck?.signal || 'WAIT'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-300 leading-relaxed">
+                      {isRTL
+                        ? bookmapCheck?.reasonAr || 'جاري فحص توفر عمق L2 وتدفق الصفقات للزوج الحالي...'
+                        : bookmapCheck?.reasonEn || 'Checking verified L2 depth & executed flow for active pair...'}
+                    </p>
+                    {Array.isArray(bookmapCheck?.conditions) && bookmapCheck.conditions.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+                        {bookmapCheck.conditions.map((cond: any, idx: number) => (
+                          <div
+                            key={idx}
+                            className={`text-[10px] font-mono px-2 py-1 rounded border flex items-center justify-between ${
+                              cond.passed
+                                ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+                                : 'bg-white/[0.02] border-white/[0.06] text-slate-400'
+                            }`}
+                          >
+                            <span className="truncate">{cond.name}</span>
+                            <span>{cond.passed ? 'OK' : 'WAIT'}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="sabaa-divider" />
@@ -1377,17 +1491,17 @@ export const AutoTraderView: React.FC<AutoTraderViewProps> = ({
                 </div>
               </div>
 
-              {/* Account Mode (Real Live Locked) */}
-              <div className="p-3.5 rounded-xl sabaa-panel-emerald flex items-center justify-between gap-3">
+              {/* Target Account Mode */}
+              <div className="p-3.5 rounded-xl flex items-center justify-between gap-3 sabaa-panel-gold">
                 <div>
                   <span className="text-xs font-bold text-slate-100 block">
-                    {isRTL ? 'وضع الحساب المستهدف' : 'Target Account Mode'}
+                    {isRTL ? 'وضع الحساب النشط' : 'Active Account Mode'}
                   </span>
-                  <span className="text-[10px] text-emerald-400">
-                    {isRTL ? 'حساب حقيقي فقط (تنفيذ فعلي 100%)' : 'Real Live Account Only (100% Real Execution)'}
+                  <span className="text-[10px] text-amber-300">
+                    {isRTL ? 'حساب حقيقي مباشر معزول (REAL LIVE)' : 'Isolated Live Real Account (REAL)'}
                   </span>
                 </div>
-                <span className="px-3 py-1.5 rounded-lg text-xs font-mono font-black bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 whitespace-nowrap shrink-0">
+                <span className="px-3 py-1.5 rounded-lg text-xs font-mono font-black border whitespace-nowrap shrink-0 bg-amber-500/15 text-amber-300 border-amber-500/40">
                   REAL LIVE
                 </span>
               </div>

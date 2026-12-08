@@ -9,6 +9,8 @@ import { AutoTraderEngine } from '../AutoTraderEngine';
 import { SbaaStrategyEngine } from '../sbaa/SbaaStrategyEngine';
 import { AccountMode } from '../types';
 import { telegramBotService } from './TelegramBotService';
+import { isTrendFollowingProStrategy, pythonStrategyBridge } from '../PythonStrategyBridge';
+import { BookmapService } from '../bookmap/BookmapService';
 
 const OWNER_EMAIL = (process.env.ADMIN_OWNER_EMAIL || 'zakurmahmut@gmail.com').trim().toLowerCase();
 
@@ -34,6 +36,7 @@ export interface UserWorkspace {
   poService: PocketOptionService;
   sbaaEngine: SbaaStrategyEngine;
   autoTraderEngine: AutoTraderEngine;
+  bookmapService: BookmapService;
   sseClients: Response[];
   lastActiveAt: number;
   broadcastSSE: (event: string, data: any) => void;
@@ -42,6 +45,14 @@ export interface UserWorkspace {
     isConnected: boolean;
     waitReason: string | null;
   };
+  getEffectiveDemoBalance: (brokerBalance: number | null | undefined) => number | null;
+  getDiagnosticsWithSimulation: () => any;
+  getSimulatedOrders: () => {
+    activeDeals: any[];
+    history: any[];
+    total: number;
+  };
+  clearSimulatedState: () => void;
 }
 
 export class UserWorkspaceManager {
@@ -151,7 +162,7 @@ export class UserWorkspaceManager {
       process.env.PO_ENDPOINT || 'wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket'
     );
 
-    // Strictly empty credentials on workspace creation: user must explicitly supply their own SSD
+    // Strictly empty credentials on workspace creation: user must explicitly link their own SSD
     const poService = new PocketOptionService(
       candleBuilder,
       defaultEndpoint,
@@ -161,6 +172,7 @@ export class UserWorkspaceManager {
       60,
       null
     );
+    marketDataStore.setAccountMode(defaultMode, poService.getSessionGeneration());
 
     const sbaaEngine = new SbaaStrategyEngine(
       candleBuilder,
@@ -183,12 +195,124 @@ export class UserWorkspaceManager {
       cleanId
     );
 
+    const bookmapService = new BookmapService(
+      cleanId,
+      poService,
+      marketDataStore,
+      candleBuilder,
+      broadcastSSE
+    );
+    autoTraderEngine.setBookmapService(bookmapService);
+
+    const getEffectiveDemoBalance = (brokerBalance: number | null | undefined): number | null => {
+      if (brokerBalance === null || brokerBalance === undefined || !Number.isFinite(Number(brokerBalance))) {
+        return null;
+      }
+      return Math.round(Number(brokerBalance) * 100) / 100;
+    };
+
+    const getDiagnosticsWithSimulation = () => {
+      const rawDiag = poService.getDiagnostics();
+      const rawBal = getEffectiveDemoBalance(rawDiag?.account?.balance);
+      const rawMode: AccountMode =
+        rawDiag?.account?.accountMode || (rawDiag?.account?.isDemo ? 'DEMO' : 'REAL');
+      const isDemoFlag = rawMode === 'DEMO';
+      return {
+        ...rawDiag,
+        isDemo: isDemoFlag,
+        account: {
+          ...rawDiag.account,
+          isDemo: isDemoFlag,
+          accountMode: rawMode,
+          balance: rawBal,
+        },
+      };
+    };
+
+    const getSimulatedOrders = () => {
+      const activeDeals = poService.getActiveDeals();
+      const history = poService.getDealsHistory();
+      return {
+        activeDeals,
+        history,
+        total: activeDeals.length + history.length,
+      };
+    };
+
+    const clearSimulatedState = () => {
+      // No local simulated state; orders and balances are 100% live from Pocket Option broker.
+    };
+
+    const refreshPythonTrendFollowing = async (asset: string, tf: number, closedCandles: any[], emitClosedSignal: boolean) => {
+      try {
+        const cleanClosed = (closedCandles || []).filter((c) => c && c.isClosed !== false);
+        if (cleanClosed.length === 0) return;
+
+        const targetHtfSec =
+          tf === 5 ? 60 :
+          tf === 15 ? 60 :
+          tf === 30 ? 300 :
+          tf === 60 ? 300 :
+          tf === 300 ? 900 :
+          tf === 900 ? 3600 :
+          tf === 1800 ? 14400 :
+          tf === 3600 ? 14400 :
+          tf === 14400 ? 86400 : undefined;
+
+        const htfCandles = targetHtfSec ? marketDataStore.getClosedCandlesFor(asset, targetHtfSec) : [];
+
+        const evalRes = await pythonStrategyBridge.analyzeCandles({
+          asset,
+          timeframe: tf,
+          candles: cleanClosed,
+          htfCandles: htfCandles.length >= 55 ? htfCandles : undefined,
+          htfTimeframe: htfCandles.length >= 55 ? targetHtfSec : undefined,
+          checkFreshness: false,
+          stripTrailingUnclosed: false,
+        });
+
+        strategyEngine.updatePythonStrategyResult(asset, tf, evalRes.result);
+
+        broadcastSSE('python_strategy_update', {
+          asset,
+          timeframe: tf,
+          strategy: evalRes.result,
+          engineStatus: pythonStrategyBridge.getStatus(),
+        });
+
+        const selectedStrat = strategyEngine.getSettings().strategy || strategyEngine.getSettings().selectedStrategy;
+        if (emitClosedSignal && isTrendFollowingProStrategy(selectedStrat) && cleanClosed.length > 0) {
+          const latestClosed = cleanClosed[cleanClosed.length - 1];
+          const updatedSignal = strategyEngine.evaluateClosedCandle(
+            asset,
+            tf,
+            latestClosed,
+            cleanClosed,
+            {
+              isAuthVerified: poService.isAuthVerified(),
+              isConnected: poService.isConnected(),
+              waitReason: poService.getStrategyWaitReason(),
+            }
+          );
+          const indicators = strategyEngine.calculateIndicators(asset, tf);
+          const performance = strategyEngine.getPerformanceMetrics();
+          broadcastSSE('candle_closed', {
+            candle: latestClosed,
+            signal: updatedSignal,
+            indicators,
+            performance,
+            diagnostics: marketDataStore.getDiagnostics(),
+          });
+        }
+      } catch (err) {
+        console.warn(`[Workspace:${cleanId}] Python refresh warning:`, err);
+      }
+    };
+
     marketDataStore.onCandlesLoaded((asset, tf, loadedCandles) => {
-      candleBuilder.loadHistoricalCandles(
-        asset,
-        tf,
-        loadedCandles.filter((c) => c.isClosed)
-      );
+      const closedOnly = loadedCandles.filter((c) => c.isClosed);
+      candleBuilder.loadHistoricalCandles(asset, tf, closedOnly);
+      void refreshPythonTrendFollowing(asset, tf, closedOnly, false);
       broadcastSSE('candles_loaded', {
         asset,
         timeframe: tf,
@@ -212,6 +336,7 @@ export class UserWorkspaceManager {
       }
       marketDataStore.loadHistoricalCandles(asset, tf, candles);
       candleBuilder.loadHistoricalCandles(asset, tf, candles);
+      void refreshPythonTrendFollowing(asset, tf, candles.filter((c) => c.isClosed !== false), false);
       broadcastSSE('candles_loaded', {
         asset,
         timeframe: tf,
@@ -290,6 +415,7 @@ export class UserWorkspaceManager {
           allClosed,
           getUpstreamGate()
         );
+        void refreshPythonTrendFollowing(asset, timeframe, allClosed, true);
         autoTraderEngine.onSignalUpdate(signal);
         sbaaEngine.evaluateMarket(asset, timeframe);
         const indicators = strategyEngine.calculateIndicators(asset, timeframe);
@@ -345,7 +471,7 @@ export class UserWorkspaceManager {
 
         broadcastSSE('status', {
           status,
-          diagnostics: poService.getDiagnostics(),
+          diagnostics: getDiagnosticsWithSimulation(),
           marketStore: marketDataStore.getDiagnostics(),
         });
       } catch (err) {
@@ -363,10 +489,18 @@ export class UserWorkspaceManager {
 
     poService.onBalanceUpdated((balanceInfo) => {
       try {
-        broadcastSSE('balance', balanceInfo);
+        const eff = getEffectiveDemoBalance(balanceInfo?.balance);
+        const activeMode = poService.getAccountMode();
+        const isDemoFlag = activeMode === 'DEMO';
+        broadcastSSE('balance', {
+          ...balanceInfo,
+          balance: eff,
+          isDemo: isDemoFlag,
+          accountMode: activeMode,
+        });
         broadcastSSE('status', {
-          status: poService.getStatus ? poService.getStatus() : 'connected',
-          diagnostics: poService.getDiagnostics(),
+          status: poService.isConnected() ? 'connected' : 'disconnected',
+          diagnostics: getDiagnosticsWithSimulation(),
           marketStore: marketDataStore.getDiagnostics(),
         });
       } catch (err) {
@@ -403,14 +537,19 @@ export class UserWorkspaceManager {
       poService,
       sbaaEngine,
       autoTraderEngine,
+      bookmapService,
       sseClients,
       lastActiveAt: Date.now(),
       broadcastSSE,
       getUpstreamGate,
+      getEffectiveDemoBalance,
+      getDiagnosticsWithSimulation,
+      getSimulatedOrders,
+      clearSimulatedState,
     };
 
     this.workspaces.set(cleanId, workspace);
-    console.log(`[WorkspaceManager] Created isolated workspace for user ${cleanId}${isOwner ? ' (OWNER)' : ''}`);
+    console.log(`[WorkspaceManager] Created isolated workspace for user ${cleanId}${isOwner ? ' (OWNER)' : ''} (${defaultMode})`);
     return workspace;
   }
 
@@ -424,12 +563,15 @@ export class UserWorkspaceManager {
       ws.autoTraderEngine.stop();
     } catch {}
     try {
+      ws.bookmapService.dispose();
+    } catch {}
+    try {
       ws.poService.disconnect();
     } catch {}
     try {
       ws.broadcastSSE('status', {
         status: 'disconnected',
-        diagnostics: ws.poService.getDiagnostics(),
+        diagnostics: ws.getDiagnosticsWithSimulation(),
         marketStore: ws.marketDataStore.getDiagnostics(),
       });
     } catch {}
@@ -480,6 +622,13 @@ export class UserWorkspaceManager {
 
   public getWorkspaceCount(): number {
     return this.workspaces.size;
+  }
+
+  public resetAllWorkspacesForTests(): void {
+    for (const [uid] of this.workspaces) {
+      this.disconnectUserWorkspace(uid);
+    }
+    this.workspaces.clear();
   }
 }
 

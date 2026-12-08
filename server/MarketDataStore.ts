@@ -40,7 +40,7 @@ export class MarketDataStore {
 
   // Dedicated OTCCandleStore for zero-leakage, zero-TradingView broker persistence
   private otcCandleStore: OTCCandleStore;
-  private activeMode: AccountMode = 'DEMO';
+  private activeMode: AccountMode = 'REAL';
 
   // Separated candle storage: closed historical candles vs current live forming candle
   private closedCandles: Candle[] = [];
@@ -469,19 +469,34 @@ export class MarketDataStore {
     }
 
     // 2. Timeframe valid
-    if (!timeframe || typeof timeframe !== 'number' || timeframe <= 0) {
+    if (!timeframe || typeof timeframe !== 'number' || !Number.isFinite(timeframe) || timeframe <= 0) {
       errors.push('Timeframe must be a positive integer');
     }
 
-    // 3. Check closed candles count
-    const count = this.closedCandles.length;
+    // 3. Check closed candles count for the requested asset/timeframe context
+    let targetCandles = this.getClosedCandlesFor(asset, timeframe);
+    if (targetCandles.length === 0 && asset === this.activeAsset && timeframe === this.timeframe) {
+      targetCandles = this.closedCandles;
+    }
+
+    const count = targetCandles.length;
     if (count < minRequired) {
       errors.push(`Insufficient closed candles: ${count} available, ${minRequired} required for SMA 50 and stable indicators`);
     }
 
-    // 4. Validate chronological order, non-duplication, and OHLC physics
-    for (let i = 0; i < this.closedCandles.length; i++) {
-      const c = this.closedCandles[i];
+    // 4. Validate chronological order, non-duplication, context isolation, and OHLC physics
+    for (let i = 0; i < targetCandles.length; i++) {
+      const c = targetCandles[i];
+
+      if (c.asset && c.asset !== asset) {
+        errors.push(`Candle at index ${i} belongs to asset ${c.asset}, expected ${asset}`);
+        break;
+      }
+
+      if (c.timeframe && c.timeframe !== timeframe) {
+        errors.push(`Candle at index ${i} has timeframe ${c.timeframe}s, expected ${timeframe}s`);
+        break;
+      }
 
       // Physical OHLC values
       if (
@@ -489,10 +504,12 @@ export class MarketDataStore {
         typeof c.high !== 'number' ||
         typeof c.low !== 'number' ||
         typeof c.close !== 'number' ||
-        isNaN(c.open) ||
-        isNaN(c.high) ||
-        isNaN(c.low) ||
-        isNaN(c.close) ||
+        !Number.isFinite(c.open) ||
+        !Number.isFinite(c.high) ||
+        !Number.isFinite(c.low) ||
+        !Number.isFinite(c.close) ||
+        !Number.isFinite(c.time) ||
+        c.time <= 0 ||
         c.open <= 0 ||
         c.high <= 0 ||
         c.low <= 0 ||
@@ -507,7 +524,7 @@ export class MarketDataStore {
 
       // Chronological & duplication checks
       if (i > 0) {
-        const prev = this.closedCandles[i - 1];
+        const prev = targetCandles[i - 1];
         if (c.time <= prev.time) {
           errors.push(`Chronological timestamp violation: candle at ${c.time} <= previous candle at ${prev.time}`);
           break;

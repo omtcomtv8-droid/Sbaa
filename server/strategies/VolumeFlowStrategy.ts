@@ -61,7 +61,18 @@ export class VolumeFlowStrategy {
 
     const n = candles.length;
     const slice = candles.slice(n - period);
-    const hasRealVolume = slice.some((c) => typeof c.volume === 'number' && c.volume > 1);
+    const hasNumericVolume = slice.some((c) => typeof c.volume === 'number' && Number.isFinite(c.volume) && c.volume > 1);
+    const isTickCountSource = slice.some(
+      (c) =>
+        (typeof c.source === 'string' && c.source.toLowerCase().includes('pocket')) ||
+        (typeof c.asset === 'string' && c.asset.toLowerCase().includes('_otc'))
+    );
+    const hasExchangeVolume = hasNumericVolume && !isTickCountSource;
+    const volumeLabel = hasExchangeVolume
+      ? 'Exchange Volume'
+      : hasNumericVolume
+      ? 'OTC Tick-Count Proxy'
+      : 'Price-Range Proxy';
 
     let sumMfv = 0;
     let sumVol = 0;
@@ -69,7 +80,7 @@ export class VolumeFlowStrategy {
     for (const c of slice) {
       // Scale-invariant range activity proxy for spot FX feeds where exchange volume === 0
       const rangeProxy = Math.max(0.0001, ((c.high - c.low) / Math.max(c.open, 1e-8)) * 100000);
-      const vol = hasRealVolume && c.volume && c.volume > 0 ? c.volume : rangeProxy;
+      const vol = hasNumericVolume && c.volume && c.volume > 0 ? c.volume : rangeProxy;
       const range = c.high - c.low;
       let mfm = 0;
       if (range > 0) {
@@ -151,7 +162,7 @@ export class VolumeFlowStrategy {
       confidence = Math.max(bullishScore, Math.min(95, 65 + bullStrength));
       score = (bullishScore / 100) * weight * 2;
       reasons.push(
-        `Strong ${hasRealVolume ? 'Volume' : 'Price-Flow'} Accumulation (CMF: +${cmf.toFixed(3)})`,
+        `Strong ${volumeLabel} Accumulation (CMF: +${cmf.toFixed(3)})`,
         'Accumulation confirmed with bullish candle close'
       );
     } else if (isBearFlow && isBearCandle) {
@@ -160,7 +171,7 @@ export class VolumeFlowStrategy {
       confidence = Math.max(bearishScore, Math.min(95, 65 + bearStrength));
       score = -(bearishScore / 100) * weight * 2;
       reasons.push(
-        `Strong ${hasRealVolume ? 'Volume' : 'Price-Flow'} Distribution (CMF: ${cmf.toFixed(3)})`,
+        `Strong ${volumeLabel} Distribution (CMF: ${cmf.toFixed(3)})`,
         'Distribution confirmed with bearish candle close'
       );
     } else {
@@ -168,7 +179,7 @@ export class VolumeFlowStrategy {
       signal = 'WAIT';
       confidence = Math.max(bullishScore, bearishScore);
       score = 0;
-      reasons.push(`Neutral Volume Flow (CMF: ${cmf.toFixed(3)}), awaiting aligned close & flow > 0.10`);
+      reasons.push(`Neutral ${volumeLabel} (CMF: ${cmf.toFixed(3)}), awaiting aligned close & flow > 0.10`);
     }
 
     return {
@@ -189,7 +200,8 @@ export class VolumeFlowStrategy {
       indicatorValues: {
         cmf: Number(cmf.toFixed(4)),
         volumeAccumulation: cmf > 0 ? 1 : 0,
-        usedRangeProxy: hasRealVolume ? 0 : 1,
+        usedRangeProxy: hasNumericVolume ? 0 : 1,
+        isOtcTickVolumeProxy: isTickCountSource && hasNumericVolume ? 1 : 0,
       },
     };
   }

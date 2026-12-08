@@ -107,6 +107,7 @@ export const Header: React.FC<HeaderProps> = ({
   const isBalanceLoading =
     (effectiveBalance === null || effectiveBalance === undefined) &&
     (subsystems?.account === 'LOADING' || poSession.balanceState === 'BALANCE_LOADING');
+  const resolvedAccountMode = 'REAL' as const;
 
   const getStatusBadge = () => {
     switch (overall) {
@@ -252,7 +253,7 @@ export const Header: React.FC<HeaderProps> = ({
                 <h1 className="text-sm sm:text-base font-black tracking-tight sabaa-wordmark truncate">
                   SABAA QUANT
                 </h1>
-                <span className="hidden sm:inline text-[10px] font-mono text-emerald-400/90 font-semibold whitespace-nowrap">
+                <span className="hidden sm:inline text-[10px] font-mono font-semibold whitespace-nowrap text-amber-300/90">
                   · REAL LIVE
                 </span>
               </div>
@@ -293,7 +294,7 @@ export const Header: React.FC<HeaderProps> = ({
                   ? isRTL
                     ? `الحساب الحقيقي النشط ($${effectiveBalance?.toFixed(2) || '0.00'})`
                     : `Active Real Account ($${effectiveBalance?.toFixed(2) || '0.00'})`
-                  : 'Real account session status'
+                  : 'Pocket Option SSD session status'
               }
             >
               {subsystems?.auth === 'failed' || account.status === 'INVALID' || account.status === 'EXPIRED' ? (
@@ -301,9 +302,9 @@ export const Header: React.FC<HeaderProps> = ({
                   {t('header.unauthorized', 'UNAUTHORIZED')}
                 </span>
               ) : diagnostics?.authVerified ? (
-                <span className="text-[9px] font-bold uppercase font-mono flex items-center gap-1 text-emerald-400">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  REAL
+                <span className="text-[9px] font-bold uppercase font-mono flex items-center gap-1 text-amber-400">
+                  <span className="w-1.5 h-1.5 rounded-full animate-pulse bg-amber-400" />
+                  {resolvedAccountMode}
                 </span>
               ) : (
                 <span className="text-[9px] font-bold uppercase text-slate-500 font-mono">

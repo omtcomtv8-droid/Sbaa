@@ -70,6 +70,19 @@ export interface DeviceRecord {
   revocationReason?: string | null;
 }
 
+export type ActivationErrorCode =
+  | 'CODE_NOT_FOUND'
+  | 'CODE_EXPIRED'
+  | 'CODE_REVOKED'
+  | 'CODE_ALREADY_USED'
+  | 'CODE_ALREADY_ACTIVATED'
+  | 'DATABASE_ERROR'
+  | 'AUTH_ERROR'
+  | 'SERVER_ERROR'
+  | 'DEVICE_LIMIT_REACHED'
+  | 'RATE_LIMITED'
+  | 'INVALID_INPUT';
+
 export interface UserSessionRecord {
   id: string;
   sessionToken: string;
@@ -78,6 +91,7 @@ export interface UserSessionRecord {
   deviceToken: string;
   deviceId: string;
   codeId: string;
+  code?: string | null;
   expiresAt: string;
   status: 'ACTIVE' | 'EXPIRED' | 'REVOKED';
   createdAt: string;
@@ -120,4 +134,36 @@ export interface DashboardStats {
   totalCodesCreated: number;
   codesExpiringSoon: number; // Expiring in next 48h
   recentSecurityEvents: number;
+}
+
+export type UserSsdConnectionStatus =
+  | 'CONNECTED'
+  | 'CONNECTING'
+  | 'DISCONNECTED'
+  | 'FAILED'
+  | 'EXPIRED';
+
+export interface UserSsdConnectionRecord {
+  id: string;
+  user_id: string;
+  provider: 'pocket_option';
+  account_reference: string;
+  connection_status: UserSsdConnectionStatus;
+  account_type: 'REAL' | 'DEMO';
+  endpoint: string;
+  session_token_masked: string;
+  demo_balance: number | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  last_verified_at: string | null;
+}
+
+export interface UserSsdSecretRecord {
+  user_id: string;
+  encrypted_ssd: string;
+  endpoint: string;
+  account_uid: string;
+  provider: 'pocket_option';
+  updated_at: string;
 }

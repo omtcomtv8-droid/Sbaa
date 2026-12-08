@@ -83,12 +83,14 @@ class EmaTrendStrategy(BaseStrategy):
             )
 
         curr_close = closes[-1]
+        prev_close = closes[-2]
         curr_ema20 = ema20_series[-1]
         curr_ema50 = ema50_series[-1]
         curr_ema200 = ema200_series[-1]
 
         prev_ema20 = ema20_series[-2] if len(ema20_series) >= 2 else curr_ema20
         slope20 = curr_ema20 - prev_ema20
+        ext_ratio = abs(curr_close - curr_ema20) / curr_close if curr_close > 0 else 0.0
 
         indicators = {
             "close": curr_close,
@@ -104,13 +106,15 @@ class EmaTrendStrategy(BaseStrategy):
         spread_fast_mid = abs(curr_ema20 - curr_ema50) / curr_close
         if spread_fast_mid < 0.00015:
             rejections.append("غياب الاتجاه الواضح: تداخل شديد بين المتوسطات السريعة (سوق عرضي)")
+        if ext_ratio > 0.006:
+            rejections.append("تمدد سعري مفرط بعيداً عن EMA 20: تجنب مطاردة التشبع")
 
-        # شرط الشراء (Bullish Trend Alignment)
-        is_bull_align = curr_close > curr_ema20 > curr_ema50 > curr_ema200
+        # شرط الشراء (Bullish Trend Alignment + Step Close Momentum)
+        is_bull_align = curr_close > curr_ema20 > curr_ema50 > curr_ema200 and curr_close > prev_close
         is_bull_slope = slope20 > 0
 
-        # شرط البيع (Bearish Trend Alignment)
-        is_bear_align = curr_close < curr_ema20 < curr_ema50 < curr_ema200
+        # شرط البيع (Bearish Trend Alignment + Step Close Momentum)
+        is_bear_align = curr_close < curr_ema20 < curr_ema50 < curr_ema200 and curr_close < prev_close
         is_bear_slope = slope20 < 0
 
         if is_bull_align and is_bull_slope and not rejections:

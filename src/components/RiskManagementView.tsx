@@ -26,11 +26,10 @@ interface RiskManagementViewProps {
 
 export const RiskManagementView: React.FC<RiskManagementViewProps> = ({
   initialBalance,
-  isDemo: propIsDemo,
+  isDemo: _propIsDemo,
 }) => {
   const { t, tTerm, isRTL } = useLanguage();
   const [accountBalance, setAccountBalance] = useState<number>(initialBalance || 1000);
-  const [isDemo, setIsDemo] = useState<boolean>(propIsDemo ?? true);
   const [activeStrategyType, setActiveStrategyType] = useState<'fixed' | 'martingale' | 'compound'>('fixed');
   const [payoutPercent, setPayoutPercent] = useState<number>(85); // Pocket Option payout %
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
@@ -57,12 +56,8 @@ export const RiskManagementView: React.FC<RiskManagementViewProps> = ({
       const res = await safeFetchJson<any>('/api/status');
       if (res.ok && res.data) {
         const liveBal = res.data.diagnostics?.account?.balance;
-        const liveIsDemo = res.data.diagnostics?.account?.isDemo;
         if (typeof liveBal === 'number' && !isNaN(liveBal) && liveBal > 0) {
           setAccountBalance(Number(liveBal.toFixed(2)));
-        }
-        if (liveIsDemo !== undefined) {
-          setIsDemo(Boolean(liveIsDemo));
         }
       }
     } catch (e) {
@@ -172,8 +167,8 @@ export const RiskManagementView: React.FC<RiskManagementViewProps> = ({
         <div className="p-4 rounded-2xl sabaa-kpi-card space-y-2">
           <div className="flex items-center justify-between text-xs text-slate-400">
             <span>الرصيد المتاح</span>
-            <span className={`font-mono font-bold text-[10px] ${isDemo ? 'text-amber-300' : 'text-emerald-400'}`}>
-              {isDemo ? 'DEMO' : 'REAL'}
+            <span className="font-mono font-bold text-[10px] text-emerald-400">
+              REAL
             </span>
           </div>
           <div className="flex items-center gap-2">

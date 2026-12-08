@@ -1,5 +1,41 @@
 import { Candle, IndicatorMetrics } from './types';
 
+function isFinitePositive(val: unknown): val is number {
+  return typeof val === 'number' && Number.isFinite(val) && val > 0;
+}
+
+function hasValidNumbers(values: number[]): boolean {
+  if (!Array.isArray(values) || values.length === 0) return false;
+  for (let i = 0; i < values.length; i++) {
+    if (typeof values[i] !== 'number' || !Number.isFinite(values[i])) return false;
+  }
+  return true;
+}
+
+function hasValidCandles(candles: Candle[]): boolean {
+  if (!Array.isArray(candles) || candles.length === 0) return false;
+  for (let i = 0; i < candles.length; i++) {
+    const c = candles[i];
+    if (
+      !c ||
+      !Number.isFinite(c.open) ||
+      !Number.isFinite(c.high) ||
+      !Number.isFinite(c.low) ||
+      !Number.isFinite(c.close) ||
+      c.open <= 0 ||
+      c.high <= 0 ||
+      c.low <= 0 ||
+      c.close <= 0 ||
+      c.high < Math.max(c.open, c.close) - 1e-8 ||
+      c.low > Math.min(c.open, c.close) + 1e-8 ||
+      c.high < c.low - 1e-8
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Calculates Relative Strength Index (RSI) using Wilder's smoothed moving average.
  * Formula:
@@ -7,7 +43,7 @@ import { Candle, IndicatorMetrics } from './types';
  * RSI = 100 - (100 / (1 + RS))
  */
 export function calculateRSI(closes: number[], period: number = 14): number | null {
-  if (closes.length <= period) return null;
+  if (!Number.isFinite(period) || period < 1 || closes.length <= period || !hasValidNumbers(closes)) return null;
 
   let gains = 0;
   let losses = 0;
@@ -45,7 +81,7 @@ export function calculateRSI(closes: number[], period: number = 14): number | nu
  * Multiplier k = 2 / (period + 1)
  */
 export function calculateEMASeries(values: number[], period: number): number[] {
-  if (values.length < period) return [];
+  if (!Number.isFinite(period) || period < 1 || values.length < period || !hasValidNumbers(values)) return [];
 
   const k = 2 / (period + 1);
   const result: number[] = [];
@@ -77,7 +113,7 @@ export function calculateEMA(values: number[], period: number): number | null {
  * Calculates Simple Moving Average (SMA).
  */
 export function calculateSMA(values: number[], period: number): number | null {
-  if (values.length < period) return null;
+  if (!Number.isFinite(period) || period < 1 || values.length < period || !hasValidNumbers(values)) return null;
   const slice = values.slice(-period);
   const sum = slice.reduce((a, b) => a + b, 0);
   return Number((sum / period).toFixed(5));
@@ -91,7 +127,16 @@ export function calculateBollingerBands(
   period: number = 20,
   stdDevMultiplier: number = 2
 ): { upper: number; middle: number; lower: number; bandwidth: number; percentB: number } | null {
-  if (closes.length < period) return null;
+  if (
+    !Number.isFinite(period) ||
+    period < 1 ||
+    !Number.isFinite(stdDevMultiplier) ||
+    stdDevMultiplier <= 0 ||
+    closes.length < period ||
+    !hasValidNumbers(closes)
+  ) {
+    return null;
+  }
 
   const slice = closes.slice(-period);
   const middle = slice.reduce((a, b) => a + b, 0) / period;
@@ -125,7 +170,18 @@ export function calculateMACD(
   slowPeriod: number = 26,
   signalPeriod: number = 9
 ): { macd: number; signal: number; histogram: number } | null {
-  if (closes.length < slowPeriod + signalPeriod) return null;
+  if (
+    !Number.isFinite(fastPeriod) ||
+    !Number.isFinite(slowPeriod) ||
+    !Number.isFinite(signalPeriod) ||
+    fastPeriod < 1 ||
+    slowPeriod <= fastPeriod ||
+    signalPeriod < 1 ||
+    closes.length < slowPeriod + signalPeriod ||
+    !hasValidNumbers(closes)
+  ) {
+    return null;
+  }
 
   const fastEMA = calculateEMASeries(closes, fastPeriod);
   const slowEMA = calculateEMASeries(closes, slowPeriod);
@@ -161,7 +217,7 @@ export function calculateATR(
   candles: Candle[],
   period: number = 14
 ): { currentATR: number; averageATR: number; volatilityState: 'HIGH' | 'NORMAL' | 'LOW' } | null {
-  if (candles.length <= period) return null;
+  if (!Number.isFinite(period) || period < 1 || candles.length <= period || !hasValidCandles(candles)) return null;
 
   const trs: number[] = [];
   for (let i = 1; i < candles.length; i++) {
@@ -215,12 +271,13 @@ export function calculateADX(
   candles: Candle[],
   period: number = 14
 ): { adx: number; plusDI: number; minusDI: number; trendStrength: 'TRENDING' | 'WEAK_TREND' | 'RANGING' } | null {
-  if (candles.length <= period * 2) return null;
+  if (!Number.isFinite(period) || period < 1 || candles.length <= period * 2 || !hasValidCandles(candles)) return null;
 
   const trs: number[] = [];
   const plusDMs: number[] = [];
   const minusDMs: number[] = [];
 
+  const dmEps = 1e-10;
   for (let i = 1; i < candles.length; i++) {
     const curr = candles[i];
     const prev = candles[i - 1];
@@ -228,8 +285,8 @@ export function calculateADX(
     const upMove = curr.high - prev.high;
     const downMove = prev.low - curr.low;
 
-    plusDMs.push(upMove > downMove && upMove > 0 ? upMove : 0);
-    minusDMs.push(downMove > upMove && downMove > 0 ? downMove : 0);
+    plusDMs.push(upMove > downMove + dmEps && upMove > dmEps ? upMove : 0);
+    minusDMs.push(downMove > upMove + dmEps && downMove > dmEps ? downMove : 0);
 
     const tr = Math.max(
       curr.high - curr.low,
@@ -254,7 +311,7 @@ export function calculateADX(
     const plusDI = smoothTR > 0 ? (smoothPlusDM / smoothTR) * 100 : 0;
     const minusDI = smoothTR > 0 ? (smoothMinusDM / smoothTR) * 100 : 0;
     const diSum = plusDI + minusDI;
-    const dx = diSum > 0 ? (Math.abs(plusDI - minusDI) / diSum) * 100 : 0;
+    const dx = diSum >= 1.0 ? (Math.abs(plusDI - minusDI) / diSum) * 100 : 0;
     dxList.push(dx);
   }
 
@@ -293,7 +350,16 @@ export function calculateStochastic(
   kPeriod: number = 14,
   dPeriod: number = 3
 ): { k: number; d: number } | null {
-  if (candles.length < kPeriod + dPeriod) return null;
+  if (
+    !Number.isFinite(kPeriod) ||
+    !Number.isFinite(dPeriod) ||
+    kPeriod < 1 ||
+    dPeriod < 1 ||
+    candles.length < kPeriod + dPeriod ||
+    !hasValidCandles(candles)
+  ) {
+    return null;
+  }
 
   const kValues: number[] = [];
 
@@ -321,7 +387,7 @@ export function calculateStochastic(
  * Calculates Price Rate of Change (ROC) / Momentum percentage.
  */
 export function calculateROC(closes: number[], period: number = 12): number | null {
-  if (closes.length <= period) return null;
+  if (!Number.isFinite(period) || period < 1 || closes.length <= period || !hasValidNumbers(closes)) return null;
   const curr = closes[closes.length - 1];
   const prev = closes[closes.length - 1 - period];
   if (prev === 0) return null;
@@ -332,7 +398,7 @@ export function calculateROC(closes: number[], period: number = 12): number | nu
  * Calculates Highest High over lookback.
  */
 export function calculateHighestHigh(candles: Candle[], lookback: number): number | null {
-  if (candles.length < lookback) return null;
+  if (!Number.isFinite(lookback) || lookback < 1 || candles.length < lookback || !hasValidCandles(candles)) return null;
   const slice = candles.slice(-lookback);
   return Number(Math.max(...slice.map((c) => c.high)).toFixed(5));
 }
@@ -341,7 +407,7 @@ export function calculateHighestHigh(candles: Candle[], lookback: number): numbe
  * Calculates Lowest Low over lookback.
  */
 export function calculateLowestLow(candles: Candle[], lookback: number): number | null {
-  if (candles.length < lookback) return null;
+  if (!Number.isFinite(lookback) || lookback < 1 || candles.length < lookback || !hasValidCandles(candles)) return null;
   const slice = candles.slice(-lookback);
   return Number(Math.min(...slice.map((c) => c.low)).toFixed(5));
 }
@@ -351,7 +417,7 @@ export function calculateLowestLow(candles: Candle[], lookback: number): number 
  * Weights increase linearly: 1, 2, ..., period.
  */
 export function calculateWMA(values: number[], period: number): number | null {
-  if (values.length < period) return null;
+  if (!Number.isFinite(period) || period < 1 || values.length < period || !hasValidNumbers(values)) return null;
   const slice = values.slice(-period);
   let weightSum = 0;
   let weightedSum = 0;
@@ -368,7 +434,7 @@ export function calculateWMA(values: number[], period: number): number | null {
  * HMA = WMA(2*WMA(n/2) - WMA(n)), sqrt(n))
  */
 export function calculateHMA(values: number[], period: number): number | null {
-  if (values.length < period + Math.round(Math.sqrt(period))) return null;
+  if (!Number.isFinite(period) || period < 2 || values.length < period + Math.round(Math.sqrt(period)) || !hasValidNumbers(values)) return null;
   const halfPeriod = Math.floor(period / 2);
   const sqrtPeriod = Math.round(Math.sqrt(period));
 
@@ -391,7 +457,7 @@ export function calculateHMA(values: number[], period: number): number | null {
  * Range: 0 to -100 (-20 overbought, -80 oversold)
  */
 export function calculateWilliamsR(candles: Candle[], period: number = 14): number | null {
-  if (candles.length < period) return null;
+  if (!Number.isFinite(period) || period < 1 || candles.length < period || !hasValidCandles(candles)) return null;
   const slice = candles.slice(-period);
   const highestHigh = Math.max(...slice.map((c) => c.high));
   const lowestLow = Math.min(...slice.map((c) => c.low));
@@ -410,7 +476,7 @@ export function calculateWilliamsR(candles: Candle[], period: number = 14): numb
  * CCI = (TP - SMA(TP)) / (0.015 * Mean Deviation)
  */
 export function calculateCCI(candles: Candle[], period: number = 20): number | null {
-  if (candles.length < period) return null;
+  if (!Number.isFinite(period) || period < 1 || candles.length < period || !hasValidCandles(candles)) return null;
   const slice = candles.slice(-period);
   const tps = slice.map((c) => (c.high + c.low + c.close) / 3);
 
@@ -431,7 +497,7 @@ export function calculateParabolicSAR(
   step: number = 0.02,
   maxStep: number = 0.2
 ): { sar: number; trend: 'UP' | 'DOWN' } | null {
-  if (candles.length < 5) return null;
+  if (candles.length < 5 || !hasValidCandles(candles) || !isFinitePositive(step) || !isFinitePositive(maxStep)) return null;
 
   let isUpTrend = candles[1].close > candles[0].close;
   let ep = isUpTrend ? candles[0].high : candles[0].low;
@@ -500,7 +566,7 @@ export function calculateIchimoku(candles: Candle[]): {
   senkouSpanB: number;
   cloudColor: 'BULLISH' | 'BEARISH';
 } | null {
-  if (candles.length < 52) return null;
+  if (candles.length < 52 || !hasValidCandles(candles)) return null;
 
   const getMid = (slice: Candle[]) => {
     const h = Math.max(...slice.map((c) => c.high));
@@ -534,7 +600,7 @@ export function calculatePivotPoints(candles: Candle[]): {
   r3: number;
   s3: number;
 } | null {
-  if (candles.length < 2) return null;
+  if (candles.length < 2 || !hasValidCandles(candles)) return null;
   const prev = candles[candles.length - 2];
   const high = prev.high;
   const low = prev.low;
@@ -574,15 +640,17 @@ export function calculateFibonacciRetracements(
   level786: number;
   level100: number;
 } {
-  const diff = high - low;
+  const safeHigh = Number.isFinite(high) ? high : 0;
+  const safeLow = Number.isFinite(low) ? low : 0;
+  const diff = safeHigh - safeLow;
   return {
-    level0: Number(high.toFixed(5)),
-    level236: Number((high - 0.236 * diff).toFixed(5)),
-    level382: Number((high - 0.382 * diff).toFixed(5)),
-    level500: Number((high - 0.5 * diff).toFixed(5)),
-    level618: Number((high - 0.618 * diff).toFixed(5)),
-    level786: Number((high - 0.786 * diff).toFixed(5)),
-    level100: Number(low.toFixed(5)),
+    level0: Number(safeHigh.toFixed(5)),
+    level236: Number((safeHigh - 0.236 * diff).toFixed(5)),
+    level382: Number((safeHigh - 0.382 * diff).toFixed(5)),
+    level500: Number((safeHigh - 0.5 * diff).toFixed(5)),
+    level618: Number((safeHigh - 0.618 * diff).toFixed(5)),
+    level786: Number((safeHigh - 0.786 * diff).toFixed(5)),
+    level100: Number(safeLow.toFixed(5)),
   };
 }
 
@@ -590,15 +658,16 @@ export function calculateFibonacciRetracements(
  * Calculates On-Balance Volume (OBV).
  */
 export function calculateOBV(candles: Candle[]): number | null {
-  if (candles.length === 0) return null;
+  if (candles.length === 0 || !hasValidCandles(candles)) return null;
   let obv = 0;
   for (let i = 1; i < candles.length; i++) {
     const curr = candles[i];
     const prev = candles[i - 1];
+    const vol = Number.isFinite(curr.volume) ? curr.volume : 0;
     if (curr.close > prev.close) {
-      obv += curr.volume;
+      obv += vol;
     } else if (curr.close < prev.close) {
-      obv -= curr.volume;
+      obv -= vol;
     }
   }
   return obv;
@@ -608,16 +677,83 @@ export function calculateOBV(candles: Candle[]): number | null {
  * Calculates Volume Weighted Average Price (VWAP).
  */
 export function calculateVWAP(candles: Candle[]): number | null {
-  if (candles.length === 0) return null;
+  if (candles.length === 0 || !hasValidCandles(candles)) return null;
   let cumTypicalVol = 0;
   let cumVol = 0;
 
   for (const c of candles) {
+    const vol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 0;
     const tp = (c.high + c.low + c.close) / 3;
-    cumTypicalVol += tp * c.volume;
-    cumVol += c.volume;
+    cumTypicalVol += tp * vol;
+    cumVol += vol;
   }
 
   if (cumVol === 0) return null;
   return Number((cumTypicalVol / cumVol).toFixed(5));
+}
+
+/**
+ * Calculates canonical Wilder-ATR SuperTrend indicator with recursive band clamping.
+ */
+export function calculateSuperTrend(
+  candles: Candle[],
+  period: number = 10,
+  multiplier: number = 3
+): { value: number; upperBand: number; lowerBand: number; trend: 'UP' | 'DOWN'; barsSinceFlip: number } | null {
+  if (!Number.isFinite(period) || period < 2 || !Number.isFinite(multiplier) || multiplier <= 0) return null;
+  if (candles.length < period + 2 || !hasValidCandles(candles)) return null;
+
+  const trs: number[] = [];
+  for (let i = 1; i < candles.length; i++) {
+    const c = candles[i];
+    const p = candles[i - 1];
+    trs.push(Math.max(c.high - c.low, Math.abs(c.high - p.close), Math.abs(c.low - p.close)));
+  }
+
+  if (trs.length < period) return null;
+  let atr = trs.slice(0, period).reduce((sum, v) => sum + v, 0) / period;
+  const initCandle = candles[period];
+  const initHl2 = (initCandle.high + initCandle.low) / 2;
+  let finalUpper = initHl2 + multiplier * atr;
+  let finalLower = initHl2 - multiplier * atr;
+  let trend: 1 | -1 = initCandle.close >= initHl2 ? 1 : -1;
+  let barsSinceFlip = period;
+
+  for (let idx = period + 1; idx < candles.length; idx++) {
+    const c = candles[idx];
+    const p = candles[idx - 1];
+    const tr = trs[idx - 1];
+    atr = (atr * (period - 1) + tr) / period;
+
+    const hl2 = (c.high + c.low) / 2;
+    const basicUpper = hl2 + multiplier * atr;
+    const basicLower = hl2 - multiplier * atr;
+
+    finalUpper = basicUpper < finalUpper || p.close > finalUpper ? basicUpper : finalUpper;
+    finalLower = basicLower > finalLower || p.close < finalLower ? basicLower : finalLower;
+
+    if (trend === 1) {
+      if (c.close < finalLower) {
+        trend = -1;
+        barsSinceFlip = 0;
+      } else {
+        barsSinceFlip += 1;
+      }
+    } else {
+      if (c.close > finalUpper) {
+        trend = 1;
+        barsSinceFlip = 0;
+      } else {
+        barsSinceFlip += 1;
+      }
+    }
+  }
+
+  return {
+    value: Number((trend === 1 ? finalLower : finalUpper).toFixed(5)),
+    upperBand: Number(finalUpper.toFixed(5)),
+    lowerBand: Number(finalLower.toFixed(5)),
+    trend: trend === 1 ? 'UP' : 'DOWN',
+    barsSinceFlip,
+  };
 }

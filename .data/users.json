@@ -1,14 +1,16 @@
 {
   "BpeQkvDc01MI9rCxWfmQJLtTfyx1": {
-    "lastLoginAt": "2026-11-22T15:38:16.146Z",
-    "role": "trader",
-    "activeActivationId": "code_master_sbaa0000",
-    "uid": "BpeQkvDc01MI9rCxWfmQJLtTfyx1",
-    "activeCode": "••••••••",
-    "status": "ACTIVE",
     "email": "mrh494352@gmail.com",
-    "createdAt": "2026-10-01T00:55:14.013Z",
+    "lastLoginAt": "2026-12-01T11:59:26.845Z",
     "displayName": "Rh M",
-    "updatedAt": "2026-11-22T15:38:16.146Z"
+    "status": "ACTIVE",
+    "uid": "BpeQkvDc01MI9rCxWfmQJLtTfyx1",
+    "activeActivationId": "code_master_sbaa0000",
+    "activeExpiresAt": null,
+    "photoURL": "https://lh3.googleusercontent.com/a/ACg8ocJTWSyI-AIgg6Loy4NiL0M4TfkF3BKZ5WyDoN9kl1uxeawa-Z3w=s96-c",
+    "createdAt": "2026-10-01T00:55:14.013Z",
+    "updatedAt": "2026-12-01T11:59:26.845Z",
+    "role": "trader",
+    "activeCode": "••••••••"
   }
 }

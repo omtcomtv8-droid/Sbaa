@@ -73,10 +73,14 @@ export class CciStrategy {
     }
 
     const th = config.threshold;
-    const isBullishRebound = prevCci <= -th && cci > -th;
-    const isBullishSurge = cci > th && cci > prevCci;
-    const isBearishRebound = prevCci >= th && cci < th;
-    const isBearishDrop = cci < -th && cci < prevCci;
+    const curr = candles[candles.length - 1];
+    const isBullCandle = curr.close > curr.open;
+    const isBearCandle = curr.close < curr.open;
+
+    const isBullishRebound = prevCci <= -th && cci > -th && isBullCandle;
+    const isBullishSurge = cci > th && cci <= 280 && cci > prevCci && isBullCandle;
+    const isBearishRebound = prevCci >= th && cci < th && isBearCandle;
+    const isBearishDrop = cci < -th && cci >= -280 && cci < prevCci && isBearCandle;
 
     const isBullSignal = isBullishRebound || isBullishSurge;
     const isBearSignal = isBearishRebound || isBearishDrop;

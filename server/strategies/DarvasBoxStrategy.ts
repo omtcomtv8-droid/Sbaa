@@ -53,10 +53,15 @@ export class DarvasBoxStrategy {
 
     // Scan through candles to discover historical and active Darvas boxes
     const discoveredBoxes: DarvasBox[] = [];
-    let i = 0;
+    let i = 1;
 
     while (i < n - reqConsecutive) {
-      // Step 1: Detect potential peak high
+      // Step 1: Detect genuine local swing peak (must rise above prior candle high)
+      if (slice[i].high <= slice[i - 1].high) {
+        i++;
+        continue;
+      }
+
       const peakHigh = slice[i].high;
       const peakTime = slice[i].time;
       let topConfirmed = true;
@@ -81,8 +86,9 @@ export class DarvasBoxStrategy {
       let bottomIndex = i + reqConsecutive;
       let boxConfirmedIndex = -1;
 
-      // Step 2: Track consolidation low and verify bottom
-      for (let k = i + reqConsecutive; k < n; k++) {
+      // Step 2: Track consolidation low and verify bottom within active box window
+      const maxBoxEnd = Math.min(n, i + 25);
+      for (let k = i + reqConsecutive; k < maxBoxEnd; k++) {
         if (slice[k].high > topLevel) {
           // Breakout happened before bottom could confirm or during formation
           break;
@@ -198,12 +204,13 @@ export class DarvasBoxStrategy {
       currentPriceRelativeToBox = 'INSIDE';
     }
 
-    // Breakout confirmation: candle close strictly beyond boundary
-    const isBullishBreakout = currentCandle.close > activeBox.upper;
+    // Breakout confirmation: candle close strictly beyond boundary with aligned candle & meaningful box spread
+    const hasMeaningfulBox = activeBox.spread >= currentPrice * 0.00025;
+    const isBullishBreakout = hasMeaningfulBox && currentCandle.close > activeBox.upper && currentCandle.close > currentCandle.open;
     const isPreviousInside = prevCandle.close <= activeBox.upper && prevCandle.close >= activeBox.lower;
     const isFreshBullishBreakout = isBullishBreakout && (isPreviousInside || prevCandle.close <= activeBox.upper);
 
-    const isBearishBreakdown = currentCandle.close < activeBox.lower;
+    const isBearishBreakdown = hasMeaningfulBox && currentCandle.close < activeBox.lower && currentCandle.close < currentCandle.open;
     const isFreshBearishBreakdown = isBearishBreakdown && (isPreviousInside || prevCandle.close >= activeBox.lower);
 
     // Failed breakout detection

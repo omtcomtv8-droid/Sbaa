@@ -192,8 +192,8 @@ export class PocketOptionAuthManager {
     // Determine final isDemo:
     // Highest priority: User's explicitly requested expectedMode or explicit isDemo flag
     // Fallback: If not specified, use detectedIsDemo from payload if present (e.g. isDemo: 0 or 1 in frame)
-    // Default: DEMO mode (1)
-    let isDemo: 0 | 1 = 1;
+    // Default: REAL mode (0)
+    let isDemo: 0 | 1 = 0;
     if (input.expectedMode) {
       isDemo = input.expectedMode === 'DEMO' ? 1 : 0;
     } else if (input.isDemo !== undefined && input.isDemo !== null) {
@@ -201,7 +201,7 @@ export class PocketOptionAuthManager {
     } else if (detectedIsDemo !== null) {
       isDemo = detectedIsDemo;
     } else {
-      isDemo = 1;
+      isDemo = 0;
     }
 
     const accountMode: AccountMode = isDemo === 1 ? 'DEMO' : 'REAL';
@@ -323,7 +323,7 @@ export class PocketOptionAuthManager {
   }
 
   public static maskUid(uid: number | string | null | undefined): string {
-    if (!uid) return '0 (DEMO)';
+    if (!uid) return '0';
     const s = String(uid);
     if (s.length <= 4) return s;
     return `${s.slice(0, 2)}***${s.slice(-2)}`;
@@ -336,9 +336,62 @@ export class PocketOptionAuthManager {
   }
 
   public static buildDiagnosticReport(input: any): any {
+    const activeCtx = input?.activeCtx;
+    const parsed = input?.parsed;
+    const validation = input?.validation;
+    const rawSession: string = String(parsed?.session || activeCtx?.sessionToken || '');
+    const sessionMasked = rawSession ? this.maskSecret(rawSession) : 'MISSING';
+    const uidVal: number | null =
+      parsed?.uid && Number(parsed.uid) > 0
+        ? Number(parsed.uid)
+        : activeCtx?.uid && Number(activeCtx.uid) > 0
+        ? Number(activeCtx.uid)
+        : null;
+    const uidMasked = uidVal ? this.maskUid(uidVal) : null;
+    const mode: AccountMode =
+      activeCtx?.mode === 'DEMO' || parsed?.accountMode === 'DEMO' ? 'DEMO' : 'REAL';
+    const isDemoVal: 0 | 1 = mode === 'DEMO' ? 1 : 0;
+    const platformVal = Number(parsed?.platform || activeCtx?.platform || 9);
+    const endpoint = String(input?.endpoint || '');
+    const regionMatch = endpoint.match(/api-([a-z0-9-]+)\.po\.market/i);
+    const endpointRegion = regionMatch ? regionMatch[1].toUpperCase() : endpoint.includes('127.0.0.1') ? 'LOCAL' : 'CUSTOM';
+
+    const packetSentMasked = `42["auth",{"session":"${sessionMasked}","isDemo":${isDemoVal},"uid":${uidVal || 0},"platform":${platformVal}}]`;
+
     return {
       timestamp: new Date().toISOString(),
-      ...input,
+      endpoint,
+      endpointRegion,
+      connectionState: input?.connectionState || 'disconnected',
+      socketConnected: Boolean(input?.socketConnected),
+      engineIoConnected: Boolean(input?.engineIoConnected),
+      socketIoConnected: Boolean(input?.socketIoConnected),
+      sessionPresent: Boolean(rawSession && rawSession.length >= 8),
+      sessionFormat: parsed?.format || 'RAW_SESSION',
+      sessionLength: rawSession.length,
+      sessionMasked,
+      uidPresent: Boolean(uidVal && uidVal > 0),
+      uidValid: Boolean(uidVal && uidVal > 0),
+      uidSupplied: Boolean(uidVal && uidVal > 0),
+      uid: uidVal,
+      uidMasked,
+      isDemo: isDemoVal === 1,
+      isDemoSent: isDemoVal,
+      accountMode: mode,
+      platform: platformVal,
+      platformPresent: platformVal > 0,
+      platformSent: platformVal,
+      authPayloadValidated: Boolean(validation?.isValid),
+      validationError: validation?.error || null,
+      authEventSent: Boolean(input?.authEventSent),
+      authResponse: input?.authResponse || 'NONE',
+      authState: input?.authState || 'IDLE',
+      reconnectState: input?.reconnectState || 'IDLE',
+      failureReason: input?.failureReason || null,
+      generation: Number(input?.generation || 1),
+      canonicalPayloadPreview: packetSentMasked,
+      packetSentMasked,
+      preSendValid: Boolean(validation?.isValid),
     };
   }
 }

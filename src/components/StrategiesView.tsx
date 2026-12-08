@@ -171,7 +171,7 @@ const STRATEGY_CATALOG: StrategyMeta[] = [
     id: 'price_action',
     name: 'Institutional Price Action',
     category: 'Price Action',
-    description: 'Order block detection, liquidity sweep rejection, and fair value gap fills',
+    description: '10-bar liquidity sweep pinbar rejection, wick dominance, and candle body momentum dynamics',
   },
   {
     id: 'atr_volatility',
@@ -213,6 +213,26 @@ const STRATEGY_CATALOG: StrategyMeta[] = [
     description: 'Aggregated quantitative consensus verifying trend agreement across timeframes',
     defaultConfigKey: 'multiConfluence',
   },
+  {
+    id: 'trend_following_pro',
+    name: 'TREND FOLLOWING PRO (Python Engine)',
+    category: 'Trend',
+    description: 'Selective Python-computed EMA 50/200 trend detection with ADX filter, pullback confirmation, and strict trend-only entries',
+  },
+  {
+    id: 'turtle_pro',
+    name: 'Richard Dennis Turtle Trading Pro',
+    category: 'Trend',
+    description: 'Original Turtle System 1 (20/10) + Whipsaw Filter + System 2 (55/20), Wilder N ATR(20), 2N Stop Loss, and +0.5N Pyramiding up to 4 units',
+    defaultConfigKey: 'turtlePro',
+  },
+  {
+    id: 'ptj_pro',
+    name: 'Paul Tudor Jones PRO System',
+    category: 'Trend',
+    description: 'Macro SMA 200 + EMA 50 pullback entries with RSI 50 confirmation, 100-pt rule compliance score, Swing+ATR SL, 1R–5R targets & monotonic trailing SL',
+    defaultConfigKey: 'ptjPro',
+  },
 ];
 
 export const StrategiesView: React.FC<StrategiesViewProps> = ({
@@ -244,8 +264,61 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
       map.set(s.strategyId, s);
       map.set(s.strategyId.replace(/_/g, ''), s);
     }
+    if (!map.has('turtle_pro') && activeSignal?.turtleData) {
+      const td = activeSignal.turtleData;
+      const sigDir = td.lastSignal === 'BUY' ? 'UP' : td.lastSignal === 'SELL' ? 'DOWN' : 'WAIT';
+      const turtleRes: StrategyResult = {
+        strategyId: 'turtle_pro',
+        strategyName: 'Richard Dennis Turtle Trading Pro',
+        signal: sigDir,
+        score: sigDir === 'UP' ? 86 : sigDir === 'DOWN' ? -86 : 0,
+        weight: td.config?.weight ?? 1.5,
+        candleTimestamp: td.evaluatedBarTime || 0,
+        confidence: sigDir === 'WAIT' ? 30 : 86,
+        normalizedScore: sigDir === 'WAIT' ? 30 : 86,
+        bullishScore: td.lastSignal === 'BUY' ? 86 : td.marketState === 'UPTREND' ? 62 : 25,
+        bearishScore: td.lastSignal === 'SELL' ? 86 : td.marketState === 'DOWNTREND' ? 62 : 25,
+        status: td.dataReady ? 'READY' : 'INSUFFICIENT_DATA',
+        dataValid: td.dataReady,
+        qualified: sigDir !== 'WAIT',
+        reasons: [td.statusMessage],
+        blockerReasons: sigDir === 'WAIT' ? [td.statusMessage] : [],
+        symbol: td.asset || activeAsset,
+        timeframe: td.timeframe || timeframe,
+        turtleData: td,
+      };
+      map.set('turtle_pro', turtleRes);
+      map.set('turtlepro', turtleRes);
+    }
+    if (!map.has('ptj_pro') && activeSignal?.ptjData) {
+      const pd = activeSignal.ptjData;
+      const sigDir = pd.lastSignal === 'BUY' ? 'UP' : pd.lastSignal === 'SELL' ? 'DOWN' : 'WAIT';
+      const ruleScore = Math.max(0, Math.min(100, Math.round(pd.signalScore || 0)));
+      const ptjRes: StrategyResult = {
+        strategyId: 'ptj_pro',
+        strategyName: 'Paul Tudor Jones PRO System',
+        signal: sigDir,
+        score: sigDir === 'UP' ? ruleScore : sigDir === 'DOWN' ? -ruleScore : 0,
+        weight: pd.config?.weight ?? 1.5,
+        candleTimestamp: pd.evaluatedBarTime || 0,
+        confidence: ruleScore,
+        normalizedScore: ruleScore,
+        bullishScore: pd.lastSignal === 'BUY' ? ruleScore : pd.trendState === 'BULLISH' ? 50 : 20,
+        bearishScore: pd.lastSignal === 'SELL' ? ruleScore : pd.trendState === 'BEARISH' ? 50 : 20,
+        status: pd.dataReady ? 'READY' : 'INSUFFICIENT_DATA',
+        dataValid: pd.dataReady,
+        qualified: sigDir !== 'WAIT',
+        reasons: [pd.statusMessage],
+        blockerReasons: sigDir === 'WAIT' ? [pd.statusMessage] : [],
+        symbol: pd.asset || activeAsset,
+        timeframe: pd.timeframe || timeframe,
+        ptjData: pd,
+      };
+      map.set('ptj_pro', ptjRes);
+      map.set('ptjpro', ptjRes);
+    }
     return map;
-  }, [strategies]);
+  }, [strategies, activeSignal?.turtleData, activeSignal?.ptjData, activeAsset, timeframe]);
 
   // Filtered strategy list
   const filteredCatalog = useMemo(() => {
@@ -256,9 +329,9 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
       // Search query filter
       if (searchQuery.trim()) {
         const query = searchQuery.toLowerCase();
-        const matchName = item.name.toLowerCase().includes(query);
+        const matchName = item.name.toLowerCase().includes(query) || tTerm(item.name).toLowerCase().includes(query);
         const matchDesc = item.description.toLowerCase().includes(query);
-        const matchCat = item.category.toLowerCase().includes(query);
+        const matchCat = item.category.toLowerCase().includes(query) || tTerm(item.category).toLowerCase().includes(query);
         if (!matchName && !matchDesc && !matchCat) return false;
       }
 
@@ -481,26 +554,26 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
           const getMetricsPreview = () => {
             if (meta.id === 'ema_trend' && indicators) {
               return [
-                { label: 'Fast EMA', val: indicators.emaFast ? indicators.emaFast.toFixed(5) : '—' },
-                { label: 'Slow EMA', val: indicators.emaSlow ? indicators.emaSlow.toFixed(5) : '—' },
+                { label: isRTL ? 'المتوسط السريع EMA' : 'Fast EMA', val: indicators.emaFast ? indicators.emaFast.toFixed(5) : '—' },
+                { label: isRTL ? 'المتوسط البطيء EMA' : 'Slow EMA', val: indicators.emaSlow ? indicators.emaSlow.toFixed(5) : '—' },
               ];
             }
             if ((meta.id === 'rsi_momentum' || meta.id === 'rsi_reversal') && indicators) {
               return [
-                { label: 'RSI (14)', val: indicators.rsi ? indicators.rsi.toFixed(1) : '—' },
-                { label: 'Threshold', val: '70 / 30' },
+                { label: isRTL ? 'مؤشر RSI (14)' : 'RSI (14)', val: indicators.rsi ? indicators.rsi.toFixed(1) : '—' },
+                { label: isRTL ? 'نطاق التشبع' : 'Threshold', val: '70 / 30' },
               ];
             }
             if (meta.id === 'macd' && indicators?.macd) {
               return [
                 { label: 'MACD', val: indicators.macd.macd.toFixed(5) },
-                { label: 'Signal', val: indicators.macd.signal.toFixed(5) },
+                { label: isRTL ? 'خط الإشارة' : 'Signal', val: indicators.macd.signal.toFixed(5) },
               ];
             }
             if (meta.id === 'bollinger_bounce' && indicators?.bollinger) {
               return [
-                { label: 'Upper Band', val: indicators.bollinger.upper.toFixed(5) },
-                { label: 'Lower Band', val: indicators.bollinger.lower.toFixed(5) },
+                { label: isRTL ? 'الحد العلوي' : 'Upper Band', val: indicators.bollinger.upper.toFixed(5) },
+                { label: isRTL ? 'الحد السفلي' : 'Lower Band', val: indicators.bollinger.lower.toFixed(5) },
               ];
             }
             if (meta.id === 'stochastic' && indicators?.stochastic) {
@@ -518,34 +591,105 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
             if (meta.id === 'atr_volatility' && indicators?.atr) {
               return [
                 { label: 'ATR (14)', val: indicators.atr.toFixed(5) },
-                { label: 'Regime', val: indicators.volatilityState },
+                { label: isRTL ? 'حالة التقلب' : 'Regime', val: tTerm(indicators.volatilityState) },
               ];
             }
             if (meta.id === 'gann_price_time') {
               const gd = res?.gannData || activeSignal?.gannData;
               const anchorPrice = gd?.anchorHigh?.price ?? gd?.angles?.[0]?.anchorPrice ?? (gd as any)?.anchorPrice;
+              const trendAr = gd?.dominantTrend ? tTerm(gd.dominantTrend) : '—';
               return [
-                { label: 'Trend / Time Square', val: gd ? `${gd.dominantTrend} (${gd.isPriceTimeSquared ? 'Squared' : ((gd as any).timeSquareStatus || 'Active')})` : 'Awaiting data' },
-                { label: 'Gann Anchor / 1x1 Angle', val: gd && typeof anchorPrice === 'number' ? `${anchorPrice.toFixed(4)} (Bars: ${gd.elapsedBars ?? 0})` : '—' },
+                {
+                  label: isRTL ? 'الاتجاه / تربيع الزمن' : 'Trend / Time Square',
+                  val: gd
+                    ? `${trendAr} (${gd.isPriceTimeSquared ? (isRTL ? 'مربّع' : 'Squared') : (isRTL ? 'نشط' : ((gd as any).timeSquareStatus || 'Active'))})`
+                    : (isRTL ? 'في انتظار البيانات' : 'Awaiting data'),
+                },
+                {
+                  label: isRTL ? 'ارتكاز جان / زاوية 1×1' : 'Gann Anchor / 1x1 Angle',
+                  val: gd && typeof anchorPrice === 'number'
+                    ? `${anchorPrice.toFixed(4)} (${isRTL ? 'شموع' : 'Bars'}: ${gd.elapsedBars ?? 0})`
+                    : '—',
+                },
               ];
             }
             if (meta.id === 'elliott_wave') {
               const ed = res?.elliottData || activeSignal?.elliottData;
               return [
-                { label: 'Wave Pos / Status', val: ed ? `W${ed.currentWave ?? '—'} (${ed.structureStatus || 'Forming'})` : 'Awaiting data' },
-                { label: 'Wave Confidence', val: ed ? `${ed.confidenceScore ?? 0}% (${ed.dominantTrend || '—'})` : '—' },
+                {
+                  label: isRTL ? 'الموجة / الحالة' : 'Wave Pos / Status',
+                  val: ed
+                    ? `${isRTL ? 'م' : 'W'}${ed.currentWave ?? '—'} (${ed.structureStatus ? tTerm(ed.structureStatus) : (isRTL ? 'قيد التكوين' : 'Forming')})`
+                    : (isRTL ? 'في انتظار البيانات' : 'Awaiting data'),
+                },
+                {
+                  label: isRTL ? 'ثقة الموجة' : 'Wave Confidence',
+                  val: ed ? `${ed.confidenceScore ?? 0}% (${ed.dominantTrend ? tTerm(ed.dominantTrend) : '—'})` : '—',
+                },
               ];
             }
             if (meta.id === 'darvas_box') {
               const dd = res?.darvasData || activeSignal?.darvasData;
               return [
-                { label: 'Active Box', val: dd?.activeBox && typeof dd.activeBox.lower === 'number' && typeof dd.activeBox.upper === 'number' ? `${dd.activeBox.lower.toFixed(4)} - ${dd.activeBox.upper.toFixed(4)}` : 'Forming' },
-                { label: 'Breakout / Bars', val: dd?.activeBox ? `${dd.activeBox.breakoutStatus || 'INSIDE'} (${dd.activeBox.candlesInside ?? (dd.activeBox as any).candleCount ?? 0} bars)` : '—' },
+                {
+                  label: isRTL ? 'الصندوق النشط' : 'Active Box',
+                  val: dd?.activeBox && typeof dd.activeBox.lower === 'number' && typeof dd.activeBox.upper === 'number'
+                    ? `${dd.activeBox.lower.toFixed(4)} - ${dd.activeBox.upper.toFixed(4)}`
+                    : (isRTL ? 'قيد التكوين' : 'Forming'),
+                },
+                {
+                  label: isRTL ? 'الاختراق / الشموع' : 'Breakout / Bars',
+                  val: dd?.activeBox
+                    ? `${tTerm(dd.activeBox.breakoutStatus || 'INSIDE')} (${dd.activeBox.candlesInside ?? (dd.activeBox as any).candleCount ?? 0} ${isRTL ? 'شمعة' : 'bars'})`
+                    : '—',
+                },
+              ];
+            }
+            if (meta.id === 'turtle_pro') {
+              const td = res?.turtleData || activeSignal?.turtleData;
+              const sysText = td
+                ? isRTL
+                  ? td.activeSystem === 'S1_20' ? 'نظام 1 (20)' : td.activeSystem === 'S2_55' ? 'نظام 2 (55)' : 'مراقبة'
+                  : td.activeSystem
+                : '';
+              return [
+                {
+                  label: isRTL ? 'دونشيان 20 / N' : 'DC 20 / N (ATR20)',
+                  val: td?.dataReady && td.donchian20High && td.donchian20Low
+                    ? `${td.donchian20Low.toFixed(4)}–${td.donchian20High.toFixed(4)} (N=${td.nValue?.toFixed(4) ?? '—'})`
+                    : (isRTL ? 'تجميع 55 شمعة' : 'Collecting 55 bars'),
+                },
+                {
+                  label: isRTL ? 'النظام / فلتر التذبذب' : 'System / Whipsaw',
+                  val: td
+                    ? `${sysText} · ${td.whipsawFilter.s1Blocked ? (isRTL ? 'ن1 محجوب' : 'S1 Skip') : (isRTL ? 'ن1 جاهز' : 'S1 Ready')}`
+                    : (isRTL ? 'استعداد' : 'Standby'),
+                },
+              ];
+            }
+            if (meta.id === 'ptj_pro') {
+              const pd = res?.ptjData || activeSignal?.ptjData;
+              const trendTxt = pd
+                ? isRTL
+                  ? pd.trendState === 'BULLISH' ? 'صاعد' : pd.trendState === 'BEARISH' ? 'هابط' : 'محايد'
+                  : pd.trendState
+                : '';
+              return [
+                {
+                  label: isRTL ? 'SMA 200 / EMA 50' : 'SMA 200 / EMA 50',
+                  val: pd?.dataReady && pd.indicators.sma200 && pd.indicators.ema50
+                    ? `${pd.indicators.sma200.toFixed(4)} / ${pd.indicators.ema50.toFixed(4)}`
+                    : (isRTL ? 'تجميع 200 شمعة' : 'Collecting 200 bars'),
+                },
+                {
+                  label: isRTL ? 'التقييم / الاتجاه' : 'Score / Trend',
+                  val: pd ? `${pd.signalScore}/100 (${pd.scoreGrade}) · ${trendTxt}` : (isRTL ? 'استعداد' : 'Standby'),
+                },
               ];
             }
             return [
-              { label: 'Timeframe', val: `${timeframe}s` },
-              { label: 'Current Price', val: currentPrice ? currentPrice.toFixed(5) : '—' },
+              { label: tTerm('Timeframe'), val: `${timeframe}s` },
+              { label: tTerm('Current Price'), val: currentPrice ? currentPrice.toFixed(5) : '—' },
             ];
           };
 
@@ -660,13 +804,16 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
                     )}
                     {res?.blockerReasons && res.blockerReasons.length > 0 && (
                       <div className="text-[10px] text-amber-300/80 truncate pt-0.5" title={res.blockerReasons[0]}>
-                        Blocker: {res.blockerReasons[0]}
+                        {isRTL ? 'سبب الانتظار:' : 'Blocker:'} {tDynamic(res.blockerReasons[0])}
                       </div>
                     )}
                     {res?.mandatoryConditionsTotal !== undefined && (
                       <div className="text-[10px] text-slate-500 flex justify-between pt-0.5">
-                        <span>Mandatory Conditions:</span>
-                        <span>{res.mandatoryConditionsPassed ?? 0}/{res.mandatoryConditionsTotal} passed</span>
+                        <span>{isRTL ? 'الشروط الإلزامية:' : 'Mandatory Conditions:'}</span>
+                        <span>
+                          {res.mandatoryConditionsPassed ?? 0}/{res.mandatoryConditionsTotal}{' '}
+                          {isRTL ? 'متحقق' : 'passed'}
+                        </span>
                       </div>
                     )}
                   </div>
@@ -685,7 +832,9 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
                 {/* Verifiable Conditions / Evidence */}
                 {evidence.length > 0 ? (
                   <div className="pt-2 border-t border-slate-800/60 space-y-1">
-                    <div className="text-[11px] font-bold text-slate-400 uppercase">Verifiable Evidence:</div>
+                    <div className="text-[11px] font-bold text-slate-400 uppercase">
+                      {isRTL ? 'الأدلة الفنية المتحققة:' : 'Verifiable Evidence:'}
+                    </div>
                     {evidence.slice(0, 2).map((ev: any, idx) => (
                       <div key={idx} className="text-xs bg-slate-950/50 p-1.5 rounded border border-slate-800/80 flex items-start gap-1.5">
                         <CheckCircle2
@@ -706,11 +855,13 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
                   </div>
                 ) : (
                   <div className="pt-2 border-t border-slate-800/60 space-y-1">
-                    <div className="text-[11px] font-bold text-slate-400 uppercase">Reason:</div>
+                    <div className="text-[11px] font-bold text-slate-400 uppercase">
+                      {isRTL ? 'التفسير الفني:' : 'Reason:'}
+                    </div>
                     {reasons.slice(0, 2).map((r: any, idx) => {
                       const displayReason = typeof r === 'object' && r !== null
                         ? (r.signal && r.value ? `${r.signal} (${r.value})` : Array.isArray(r.evidence) ? r.evidence.join('; ') : JSON.stringify(r))
-                        : String(r);
+                        : tDynamic(String(r));
                       return (
                         <div key={idx} className="text-xs text-slate-300 flex items-start gap-1.5 leading-snug">
                           <CheckCircle2
@@ -731,7 +882,7 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
                     {(() => {
                       const gd = (res?.gannData || activeSignal?.gannData)!;
                       const anchorVal = gd.anchorHigh?.price ?? gd.angles?.[0]?.anchorPrice ?? (gd as any).anchorPrice;
-                      const anchorType = (gd as any).anchorType || 'Swing High';
+                      const anchorType = (gd as any).anchorType || (isRTL ? 'قمة ارتكاز' : 'Swing High');
                       const priceRange = typeof gd.range === 'number' ? gd.range : (gd as any).priceRange;
                       const cycleBars = gd.nearestTimeCycle ?? (gd as any).nearestCycle ?? 'N/A';
                       const cycleDist = (gd as any).cycleDistance ?? gd.barsToCycle ?? 0;
@@ -740,19 +891,21 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
                       return (
                         <div className="bg-slate-950/80 p-2 rounded-lg border border-amber-500/20 space-y-1">
                           <div className="flex items-center justify-between text-amber-300 font-bold">
-                            <span>GANN PRICE/TIME EVIDENCE</span>
-                            <span>{gd.dominantTrend}</span>
+                            <span>{isRTL ? 'أدلة جان للسعر والزمن' : 'GANN PRICE/TIME EVIDENCE'}</span>
+                            <span>{tTerm(gd.dominantTrend)}</span>
                           </div>
                           <div className="grid grid-cols-2 gap-1 text-[10px] text-slate-400">
-                            <div>Anchor: <span className="text-slate-200">{typeof anchorVal === 'number' ? anchorVal.toFixed(4) : 'N/A'} ({anchorType})</span></div>
-                            <div>Range (H-L): <span className="text-slate-200">{typeof priceRange === 'number' ? priceRange.toFixed(4) : 'N/A'}</span></div>
-                            <div>Cycle: <span className="text-slate-200">{cycleBars} bars (Dist: {cycleDist})</span></div>
-                            <div>Elapsed: <span className="text-slate-200">{gd.elapsedBars ?? 0} bars</span></div>
+                            <div>{isRTL ? 'الارتكاز:' : 'Anchor:'} <span className="text-slate-200">{typeof anchorVal === 'number' ? anchorVal.toFixed(4) : 'N/A'} ({anchorType})</span></div>
+                            <div>{isRTL ? 'المدى:' : 'Range (H-L):'} <span className="text-slate-200">{typeof priceRange === 'number' ? priceRange.toFixed(4) : 'N/A'}</span></div>
+                            <div>{isRTL ? 'الدورة:' : 'Cycle:'} <span className="text-slate-200">{cycleBars} {isRTL ? 'شمعة' : 'bars'} ({isRTL ? 'بعد:' : 'Dist:'} {cycleDist})</span></div>
+                            <div>{isRTL ? 'المنقضي:' : 'Elapsed:'} <span className="text-slate-200">{gd.elapsedBars ?? 0} {isRTL ? 'شمعة' : 'bars'}</span></div>
                           </div>
                           <div className="pt-1 text-[10px] flex items-center justify-between">
-                            <span className="text-slate-400">Time-Square:</span>
+                            <span className="text-slate-400">{isRTL ? 'تربيع الزمن:' : 'Time-Square:'}</span>
                             <span className={`font-bold ${isSquared ? 'text-amber-400' : 'text-slate-300'}`}>
-                              {isSquared ? `SQUARED (${gd.priceTimeSquareRatio ?? 1}x)` : 'IN PROGRESS'}
+                              {isSquared
+                                ? `${isRTL ? 'مربّع' : 'SQUARED'} (${gd.priceTimeSquareRatio ?? 1}x)`
+                                : (isRTL ? 'قيد التكوين' : 'IN PROGRESS')}
                             </span>
                           </div>
                           {gd.gannLevels && gd.gannLevels.length > 0 && (
@@ -777,20 +930,20 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
                       return (
                         <div className="bg-slate-950/80 p-2 rounded-lg border border-sky-500/20 space-y-1">
                           <div className="flex items-center justify-between text-sky-300 font-bold">
-                            <span>ELLIOTT WAVE STRUCTURE</span>
-                            <span>W{ed.currentWave ?? '—'} ({ed.dominantTrend || 'ACTIVE'})</span>
+                            <span>{isRTL ? 'هيكل موجات إليوت' : 'ELLIOTT WAVE STRUCTURE'}</span>
+                            <span>{isRTL ? 'م' : 'W'}{ed.currentWave ?? '—'} ({tTerm(ed.dominantTrend || 'ACTIVE')})</span>
                           </div>
                           <div className="text-[10px] text-slate-300">
-                            Status: <span className="text-sky-400 font-bold">{ed.structureStatus || 'Forming'}</span> • Confidence: <span className="text-emerald-400 font-bold">{ed.confidenceScore ?? 0}%</span>
+                            {isRTL ? 'الحالة:' : 'Status:'} <span className="text-sky-400 font-bold">{tTerm(ed.structureStatus || 'Forming')}</span> • {isRTL ? 'الثقة:' : 'Confidence:'} <span className="text-emerald-400 font-bold">{ed.confidenceScore ?? 0}%</span>
                           </div>
                           {ed.lastConfirmedStructure && (
                             <div className="text-[10px] text-slate-400">
-                              Confirmed: <span className="text-slate-200">{ed.lastConfirmedStructure}</span>
+                              {isRTL ? 'الهيكل المؤكد:' : 'Confirmed:'} <span className="text-slate-200">{ed.lastConfirmedStructure}</span>
                             </div>
                           )}
                           {ed.alternativeCount && (
                             <div className="text-[10px] text-purple-300">
-                              Alt Count: <span className="text-slate-300">{ed.alternativeCount}</span>
+                              {isRTL ? 'العد البديل:' : 'Alt Count:'} <span className="text-slate-300">{ed.alternativeCount}</span>
                             </div>
                           )}
                           {Array.isArray(ed.rulesChecked) && ed.rulesChecked.length > 0 && (
@@ -824,25 +977,27 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
                       return (
                         <div className="bg-slate-950/80 p-2 rounded-lg border border-rose-500/20 space-y-1">
                           <div className="flex items-center justify-between text-rose-300 font-bold">
-                            <span>DARVAS BOX METHODOLOGY</span>
-                            <span>{box?.isConfirmed ? 'BOX CONFIRMED' : 'FORMING'}</span>
+                            <span>{isRTL ? 'منهجية صناديق دارفاس' : 'DARVAS BOX METHODOLOGY'}</span>
+                            <span>{box?.isConfirmed ? tTerm('BOX CONFIRMED') : tTerm('FORMING')}</span>
                           </div>
                           {box ? (
                             <div className="space-y-1 text-[10px]">
                               <div className="flex items-center justify-between">
-                                <span className="text-slate-400">Top Resistance:</span>
+                                <span className="text-slate-400">{isRTL ? 'سقف الصندوق (مقاومة):' : 'Top Resistance:'}</span>
                                 <span className="text-rose-400 font-bold">{typeof box.upper === 'number' ? box.upper.toFixed(4) : 'N/A'}</span>
                               </div>
                               <div className="flex items-center justify-between">
-                                <span className="text-slate-400">Bottom Support:</span>
+                                <span className="text-slate-400">{isRTL ? 'قاع الصندوق (دعم):' : 'Bottom Support:'}</span>
                                 <span className="text-emerald-400 font-bold">{typeof box.lower === 'number' ? box.lower.toFixed(4) : 'N/A'}</span>
                               </div>
                               <div className="flex items-center justify-between">
-                                <span className="text-slate-400">Consolidation:</span>
-                                <span className="text-slate-300">{candlesCount} bars ({heightPercent.toFixed(2)}% height)</span>
+                                <span className="text-slate-400">{isRTL ? 'التماسك:' : 'Consolidation:'}</span>
+                                <span className="text-slate-300">
+                                  {candlesCount} {isRTL ? 'شمعة' : 'bars'} ({heightPercent.toFixed(2)}% {isRTL ? 'ارتفاع' : 'height'})
+                                </span>
                               </div>
                               <div className="flex items-center justify-between pt-0.5 border-t border-slate-800">
-                                <span className="text-slate-400">Breakout State:</span>
+                                <span className="text-slate-400">{isRTL ? 'حالة الاختراق:' : 'Breakout State:'}</span>
                                 <span className={`font-bold ${
                                   box.breakoutStatus === 'BREAKOUT_UP'
                                     ? 'text-emerald-400'
@@ -850,15 +1005,99 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
                                     ? 'text-rose-400'
                                     : 'text-amber-400'
                                 }`}>
-                                  {box.breakoutStatus || 'INSIDE'}
+                                  {tTerm(box.breakoutStatus || 'INSIDE')}
                                 </span>
                               </div>
                             </div>
                           ) : (
                             <div className="text-[10px] text-slate-500">
-                              Searching for confirmed 3-candle consolidation peak and trough.
+                              {isRTL
+                                ? 'جارٍ البحث عن قمة وقاع تماسك مؤكدين بـ 3 شموع.'
+                                : 'Searching for confirmed 3-candle consolidation peak and trough.'}
                             </div>
                           )}
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
+
+                {meta.id === 'turtle_pro' && (res?.turtleData || activeSignal?.turtleData) && (
+                  <div className="pt-2 border-t border-slate-800/60 space-y-1.5 text-[11px] font-mono">
+                    {(() => {
+                      const td = (res?.turtleData || activeSignal?.turtleData)!;
+                      const mStateAr =
+                        td.marketState === 'UPTREND'
+                          ? 'اتجاه صاعد'
+                          : td.marketState === 'DOWNTREND'
+                          ? 'اتجاه هابط'
+                          : td.marketState === 'RANGING'
+                          ? 'نطاق عرضي'
+                          : 'انتظار';
+                      const posAr =
+                        td.position.status === 'OPEN_LONG'
+                          ? 'شراء مفتوح'
+                          : td.position.status === 'OPEN_SHORT'
+                          ? 'بيع مفتوح'
+                          : 'لا توجد صفقة';
+                      return (
+                        <div className="bg-slate-950/80 p-2 rounded-lg border border-amber-500/25 space-y-1 text-[10px]">
+                          <div className="flex items-center justify-between text-amber-300 font-bold">
+                            <span>{isRTL ? 'السلاحف PRO (ن1 20/10 · ن2 55/20)' : 'TURTLE PRO (S1 20/10 · S2 55/20)'}</span>
+                            <span>{isRTL ? mStateAr : td.marketState}</span>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-400">{isRTL ? 'المركز:' : 'Position:'}</span>
+                            <span className="text-slate-200 font-bold">
+                              {isRTL ? posAr : td.position.status} ({td.position.units}/{td.position.maxUnits}{isRTL ? 'و' : 'U'})
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-400">{isRTL ? 'إحصاءات ن1 / ن2:' : 'S1 / S2 Stats:'}</span>
+                            <span className="text-slate-300">
+                              {isRTL ? 'ن1' : 'S1'}: {td.stats.s1Trades} ({td.stats.s1WinRate}%) · {isRTL ? 'ن2' : 'S2'}: {td.stats.s2Trades} ({td.stats.s2WinRate}%)
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
+
+                {meta.id === 'ptj_pro' && (res?.ptjData || activeSignal?.ptjData) && (
+                  <div className="pt-2 border-t border-slate-800/60 space-y-1.5 text-[11px] font-mono">
+                    {(() => {
+                      const pd = (res?.ptjData || activeSignal?.ptjData)!;
+                      const trendAr = pd.trendState === 'BULLISH' ? 'صاعد' : pd.trendState === 'BEARISH' ? 'هابط' : 'محايد';
+                      const posAr = pd.position.status === 'OPEN_LONG' ? 'شراء مفتوح' : pd.position.status === 'OPEN_SHORT' ? 'بيع مفتوح' : 'لا توجد صفقة';
+                      const stageAr =
+                        pd.position.trailingStage === 'BE (1R)'
+                          ? 'تعادل (1R)'
+                          : pd.position.trailingStage === 'LOCK +1R (2R)'
+                          ? 'تأمين +1R'
+                          : pd.position.trailingStage === 'TRAIL +2R (3R)'
+                          ? 'تتبع +2R'
+                          : pd.position.trailingStage === 'INITIAL SL'
+                          ? 'الوقف الأساسي'
+                          : 'جاهز';
+                      return (
+                        <div className="bg-slate-950/80 p-2 rounded-lg border border-sky-500/25 space-y-1 text-[10px]">
+                          <div className="flex items-center justify-between text-sky-300 font-bold">
+                            <span>{isRTL ? 'PTJ PRO (SMA 200 + EMA 50)' : 'PTJ PRO (SMA 200 + EMA 50)'}</span>
+                            <span>{isRTL ? trendAr : pd.trendState} · {pd.signalScore}/100</span>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-400">{isRTL ? 'المركز:' : 'Position:'}</span>
+                            <span className="text-slate-200 font-bold">
+                              {isRTL ? `${posAr} (${stageAr})` : `${pd.position.status} (${pd.position.trailingStage})`}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-400">{isRTL ? 'النتائج التاريخية:' : 'Backtest Stats:'}</span>
+                            <span className="text-slate-300">
+                              {pd.stats.totalTrades}{isRTL ? 'ص' : 'T'} · {isRTL ? 'نجاح' : 'WR'} {pd.stats.winRate}% · {isRTL ? 'ربحية' : 'PF'} {pd.stats.profitFactor} · {pd.stats.avgR}R
+                            </span>
+                          </div>
                         </div>
                       );
                     })()}
@@ -868,8 +1107,8 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
                 {/* Trigger Candle Info */}
                 {res?.triggerCandle && (
                   <div className="pt-1 text-[10px] font-mono text-slate-500 flex items-center justify-between">
-                    <span>Trigger: {new Date(res.triggerCandle.time * 1000).toLocaleTimeString([], { hour12: false })}</span>
-                    <span>Close: {typeof res.triggerCandle.close === 'number' ? res.triggerCandle.close.toFixed(5) : res.triggerCandle.close}</span>
+                    <span>{isRTL ? 'شمعة الإشارة:' : 'Trigger:'} {new Date(res.triggerCandle.time * 1000).toLocaleTimeString([], { hour12: false })}</span>
+                    <span>{isRTL ? 'الإغلاق:' : 'Close:'} {typeof res.triggerCandle.close === 'number' ? res.triggerCandle.close.toFixed(5) : res.triggerCandle.close}</span>
                   </div>
                 )}
               </div>
@@ -906,9 +1145,9 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
             <div className="flex items-center justify-between border-b border-white/[0.08] pb-3.5">
               <div>
                 <h3 className="text-base font-bold text-white uppercase">
-                  {settingsModalStrat.name}
+                  {tTerm(settingsModalStrat.name)}
                 </h3>
-                <p className="text-xs text-slate-400">{settingsModalStrat.description}</p>
+                <p className="text-xs text-slate-400">{tDynamic(settingsModalStrat.description)}</p>
               </div>
               <button
                 onClick={() => setSettingsModalStrat(null)}
@@ -921,11 +1160,11 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
             {saveSuccess && (
               <div className="p-3 rounded-xl sabaa-panel-emerald text-emerald-300 text-xs flex items-center gap-2">
                 <Check className="w-4 h-4 text-emerald-400" />
-                <span>Parameters saved and applied to Strategy Engine!</span>
+                <span>{isRTL ? 'تم حفظ الإعدادات وتطبيقها على محرك الاستراتيجيات!' : 'Parameters saved and applied to Strategy Engine!'}</span>
               </div>
             )}
 
-            <div className="space-y-3 text-xs">
+            <div className="space-y-2.5 text-xs max-h-[55vh] overflow-y-auto pr-1">
               {Object.entries(modalFormValues).map(([key, val]) => {
                 if (typeof val === 'boolean') {
                   return (
@@ -962,14 +1201,16 @@ export const StrategiesView: React.FC<StrategiesViewProps> = ({
                 onClick={() => setSettingsModalStrat(null)}
                 className="px-4 py-2 rounded-xl text-xs font-semibold sabaa-btn-surface cursor-pointer"
               >
-                Cancel
+                {t('common.cancel', 'Cancel')}
               </button>
               <button
                 onClick={handleSaveModalSettings}
                 disabled={savingSettings}
                 className="px-5 py-2 rounded-xl text-xs sabaa-btn-gold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
-                {savingSettings ? 'Saving...' : 'Apply Parameters'}
+                {savingSettings
+                  ? (isRTL ? 'جارٍ الحفظ...' : 'Saving...')
+                  : (isRTL ? 'تطبيق الإعدادات' : 'Apply Parameters')}
               </button>
             </div>
           </div>

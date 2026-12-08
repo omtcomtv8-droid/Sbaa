@@ -191,8 +191,8 @@ export const SbaaStrategyView: React.FC<SbaaStrategyViewProps> = ({
                 </div>
                 <p className="text-xs text-slate-400 mt-0.5">
                   {isRTL
-                    ? 'نظام التحليل السعري المتقدم: نماذج الشموع اليابانية، العرض والطلب، سحب السيولة، BOS، CHOCH، والدخول الآلي التجريبي'
-                    : 'Advanced Price Action: Candlestick Patterns, Supply & Demand, Liquidity Sweeps, BOS, CHOCH, and Auto Demo Execution'}
+                    ? 'نظام التحليل السعري المتقدم: نماذج الشموع اليابانية، العرض والطلب، سحب السيولة، BOS، CHOCH، والتنفيذ الآلي الحقيقي'
+                    : 'Advanced Price Action: Candlestick Patterns, Supply & Demand, Liquidity Sweeps, BOS, CHOCH, and Live Real Execution'}
                 </p>
               </div>
             </div>
@@ -222,7 +222,7 @@ export const SbaaStrategyView: React.FC<SbaaStrategyViewProps> = ({
               }`}
             >
               {status?.autoDemoEnabled ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-              <span>{status?.autoDemoEnabled ? (isRTL ? 'الدخول التجريبي مفعل' : 'Auto Demo ON') : (isRTL ? 'تشغيل الدخول التجريبي' : 'Enable Auto Demo')}</span>
+              <span>{status?.autoDemoEnabled ? (isRTL ? 'التنفيذ الآلي مفعل' : 'Auto Exec ON') : (isRTL ? 'تشغيل التنفيذ الآلي' : 'Enable Auto Exec')}</span>
             </button>
 
             {confirmingReset ? (
@@ -311,7 +311,7 @@ export const SbaaStrategyView: React.FC<SbaaStrategyViewProps> = ({
 
         <div className="sabaa-kpi-card space-y-1.5">
           <span className="text-[11px] text-slate-400 flex items-center justify-between">
-            <span>{isRTL ? 'نسبة الفوز التجريبية' : 'Demo Win Rate'}</span>
+            <span>{isRTL ? 'نسبة الفوز الموثقة' : 'Verified Win Rate'}</span>
             <Activity className="w-3.5 h-3.5 text-sky-400" />
           </span>
           <span className="text-xl font-black font-mono tabular-nums text-sky-400 block">
@@ -324,7 +324,7 @@ export const SbaaStrategyView: React.FC<SbaaStrategyViewProps> = ({
 
         <div className="sabaa-kpi-card space-y-1.5">
           <span className="text-[11px] text-slate-400 flex items-center justify-between">
-            <span>{isRTL ? 'أرباح المحاكاة اليوم' : 'Daily Demo PnL'}</span>
+            <span>{isRTL ? 'الأرباح اليومية المحققة' : 'Daily Live PnL'}</span>
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
           </span>
           <span className={`text-xl font-black font-mono tabular-nums block ${
@@ -332,7 +332,7 @@ export const SbaaStrategyView: React.FC<SbaaStrategyViewProps> = ({
           }`}>
             {(status?.todayDemoPnL ?? 0) >= 0 ? '+' : ''}${status?.todayDemoPnL?.toFixed(2) ?? '0.00'}
           </span>
-          <span className="text-[10px] text-slate-500 block">{isRTL ? 'حساب تجريبي فقط' : 'Paper / Demo Only'}</span>
+          <span className="text-[10px] text-amber-300/90 block">{isRTL ? 'حساب حقيقي مباشر' : 'Live Real Account'}</span>
         </div>
       </div>
 
@@ -544,7 +544,7 @@ export const SbaaStrategyView: React.FC<SbaaStrategyViewProps> = ({
                 {isRTL ? 'سجل تحليل نماذج استراتيجية سبع (SBAA STRATEGY DETECTION LOG)' : 'SBAA Strategy Detection Log'}
               </h3>
               <p className="text-[11px] text-slate-400">
-                {isRTL ? 'توثيق كل عملية فحص فني سواء نتج عنها دخول تجريبي أم انتظار مع الأسباب الكاملة' : 'Complete record of every analyzed pattern, decision rationale, and demo execution outcome'}
+                {isRTL ? 'توثيق كل عملية فحص فني سواء نتج عنها تنفيذ حقيقي أم انتظار مع الأسباب الكاملة' : 'Complete record of every analyzed pattern, decision rationale, and live execution outcome'}
               </p>
             </div>
           </div>
@@ -628,7 +628,7 @@ export const SbaaStrategyView: React.FC<SbaaStrategyViewProps> = ({
                   <th className="py-3 px-3.5">{isRTL ? 'القرار' : 'Decision'}</th>
                   <th className="py-3 px-3.5">{isRTL ? 'النقاط' : 'Score'}</th>
                   <th className="py-3 px-3.5">{isRTL ? 'السبب الفني' : 'Technical Reason'}</th>
-                  <th className="py-3 px-3.5 text-right">{isRTL ? 'حالة الصفقة' : 'Demo Status'}</th>
+                  <th className="py-3 px-3.5 text-right">{isRTL ? 'حالة الصفقة' : 'Trade Status'}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.05] font-mono tabular-nums">

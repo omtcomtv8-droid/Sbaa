@@ -216,14 +216,8 @@ export const TradeDetailModal: React.FC<TradeDetailModalProps> = ({ trade, displ
                 <h3 className="text-base sm:text-lg font-black text-slate-100">
                   {trade.asset} — {isCall ? (isRTL ? 'صفقة شراء (CALL)' : 'CALL Trade') : (isRTL ? 'صفقة بيع (PUT)' : 'PUT Trade')}
                 </h3>
-                <span
-                  className={`px-2 py-0.5 rounded text-[11px] font-mono font-bold border ${
-                    trade.accountMode === 'DEMO'
-                      ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
-                      : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                  }`}
-                >
-                  {trade.accountMode}
+                <span className="px-2 py-0.5 rounded text-[11px] font-mono font-bold border bg-emerald-500/15 text-emerald-300 border-emerald-500/30">
+                  REAL
                 </span>
                 <span
                   className={`px-2.5 py-0.5 rounded text-[11px] font-mono font-black border ${
@@ -288,7 +282,7 @@ export const TradeDetailModal: React.FC<TradeDetailModalProps> = ({ trade, displ
                 ${trade.amount.toFixed(2)}
               </div>
               <span className="text-[10px] text-slate-500 font-sans block">
-                {trade.accountMode === 'DEMO' ? 'حساب تجريبي (حد أقصى 25$)' : 'حساب حقيقي مباشر'}
+                حساب حقيقي مباشر
               </span>
             </div>
 

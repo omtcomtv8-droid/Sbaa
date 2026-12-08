@@ -71,6 +71,8 @@ export class FibonacciRetracementStrategy {
     const prev = candles[candles.length - 2];
     const currPrice = curr.close;
     const diff = high - low;
+    const minSwingDiff = currPrice * 0.0008;
+    const isMatureSwing = Math.abs(highIdx - lowIdx) >= 5 && Math.max(highIdx, lowIdx) <= slice.length - 3;
 
     if (diff <= 0) {
       return {
@@ -92,8 +94,8 @@ export class FibonacciRetracementStrategy {
 
     const fib = calculateFibonacciRetracements(high, low);
     // Index comparison determines primary swing direction (zero timestamp/index bug)
-    const isUptrendSwing = lowIdx < highIdx;
-    const isDowntrendSwing = highIdx < lowIdx;
+    const isUptrendSwing = diff >= minSwingDiff && isMatureSwing && lowIdx < highIdx;
+    const isDowntrendSwing = diff >= minSwingDiff && isMatureSwing && highIdx < lowIdx;
 
     const zoneTol = diff * 0.04;
     // Bullish pullback into 50%-61.8% retracement from swing high: [level618, level500]
@@ -110,8 +112,15 @@ export class FibonacciRetracementStrategy {
       (currPrice >= bearZoneLow && currPrice <= bearZoneHigh) ||
       (curr.high >= bearZoneLow && curr.high <= bearZoneHigh && currPrice < fib.level382);
 
-    const isBullishCandle = curr.close > curr.open && curr.close > prev.close;
-    const isBearishCandle = curr.close < curr.open && curr.close < prev.close;
+    const currRange = Math.max(1e-8, curr.high - curr.low);
+    const isBullishCandle =
+      curr.close > curr.open &&
+      curr.close > prev.close &&
+      (curr.close - curr.low) / currRange >= 0.55;
+    const isBearishCandle =
+      curr.close < curr.open &&
+      curr.close < prev.close &&
+      (curr.high - curr.close) / currRange >= 0.55;
 
     const isBullishBounce = isUptrendSwing && isInBullGoldenPocket && isBullishCandle;
     const isBearishRejection = isDowntrendSwing && isInBearGoldenPocket && isBearishCandle;

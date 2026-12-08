@@ -31,8 +31,23 @@ import {
   Layers,
   Clock,
   ChevronDown,
+  ShieldCheck,
 } from 'lucide-react';
 import { useDeviceScale } from '../hooks/useDeviceScale';
+import {
+  DEFAULT_TURTLE_CONFIG,
+  TurtleTradingProConfig,
+  TurtleTradingProData,
+  evaluateTurtleTradingPro,
+} from '../utils/turtleProEngine';
+import { TurtleDashboardPanel, TurtleOverlayToggles } from './TurtleDashboardPanel';
+import {
+  DEFAULT_PTJ_CONFIG,
+  PtjProConfig,
+  PtjProData,
+  evaluatePtjPro,
+} from '../utils/ptjProEngine';
+import { PtjDashboardPanel, PtjOverlayToggles } from './PtjDashboardPanel';
 
 export interface CandlestickChartProps {
   candles: Candle[];
@@ -55,6 +70,13 @@ export interface CandlestickChartProps {
   selectedStrategy?: string;
   backtestOverlayTrades?: any[] | null;
   onClearBacktestOverlay?: () => void;
+  turtleData?: TurtleTradingProData | null;
+  turtleSettings?: TurtleTradingProConfig;
+  onUpdateTurtleSettings?: (cfg: Partial<TurtleTradingProConfig>) => void;
+  ptjData?: PtjProData | null;
+  ptjSettings?: PtjProConfig;
+  onUpdatePtjSettings?: (cfg: Partial<PtjProConfig>) => void;
+  onSelectStrategy?: (strat: string) => void;
 }
 
 interface FormattedCandle {
@@ -86,8 +108,16 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   selectedStrategy = 'confluence',
   backtestOverlayTrades = null,
   onClearBacktestOverlay,
+  turtleData = null,
+  turtleSettings,
+  onUpdateTurtleSettings,
+  ptjData = null,
+  ptjSettings,
+  onUpdatePtjSettings,
+  onSelectStrategy,
 }) => {
-  const { t, isRTL } = useLanguage();
+  const { t, tDynamic, isRTL, language } = useLanguage();
+  const isAr = language === 'ar' || isRTL;
   const activeLevels = srLevels || levels;
 
   // Chart Container Refs
@@ -101,10 +131,21 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const bbUpperSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const bbMiddleSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const bbLowerSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const dc20UpperSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const dc20LowerSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const dc55UpperSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const dc55LowerSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const turtleExitSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const ptjSma200SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const ptjEma50SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const ptjSwingHighSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const ptjSwingLowSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const markersPrimitiveRef = useRef<any>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const gannPriceLinesRef = useRef<IPriceLine[]>([]);
   const darvasPriceLinesRef = useRef<IPriceLine[]>([]);
+  const turtlePriceLinesRef = useRef<IPriceLine[]>([]);
+  const ptjPriceLinesRef = useRef<IPriceLine[]>([]);
 
   // Track the key of last full dataset load: `${activeAsset}:${timeframe}:${datasetId}`
   const lastFullLoadKeyRef = useRef<string>('');
@@ -131,6 +172,82 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const [showGann, setShowGann] = useState(true);
   const [showElliott, setShowElliott] = useState(true);
   const [showDarvas, setShowDarvas] = useState(true);
+
+  // Richard Dennis Turtle Trading Pro Overlay & Panel State
+  const [showTurtlePro, setShowTurtlePro] = useState<boolean>(() => selectedStrategy === 'turtle_pro');
+  const [turtleOverlayToggles, setTurtleOverlayToggles] = useState<TurtleOverlayToggles>({
+    showDc20: true,
+    showDc55: true,
+    showExit: true,
+    showTradeLines: true,
+  });
+  const [localTurtleConfig, setLocalTurtleConfig] = useState<TurtleTradingProConfig>(
+    () => turtleSettings || DEFAULT_TURTLE_CONFIG
+  );
+
+  useEffect(() => {
+    if (turtleSettings) {
+      setLocalTurtleConfig(turtleSettings);
+    }
+  }, [turtleSettings]);
+
+  useEffect(() => {
+    if (selectedStrategy === 'turtle_pro') {
+      setShowTurtlePro(true);
+    }
+  }, [selectedStrategy]);
+
+  const handleToggleTurtleOverlay = useCallback((key: keyof TurtleOverlayToggles) => {
+    setTurtleOverlayToggles((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+
+  const handleUpdateTurtleConfig = useCallback(
+    (partial: Partial<TurtleTradingProConfig>) => {
+      setLocalTurtleConfig((prev) => ({ ...prev, ...partial }));
+      if (onUpdateTurtleSettings) {
+        onUpdateTurtleSettings(partial);
+      }
+    },
+    [onUpdateTurtleSettings]
+  );
+
+  // Paul Tudor Jones PRO Overlay & Panel State
+  const [showPtjPro, setShowPtjPro] = useState<boolean>(() => selectedStrategy === 'ptj_pro');
+  const [ptjOverlayToggles, setPtjOverlayToggles] = useState<PtjOverlayToggles>({
+    showSma200: true,
+    showEma50: true,
+    showSwings: true,
+    showTradeLines: true,
+  });
+  const [localPtjConfig, setLocalPtjConfig] = useState<PtjProConfig>(
+    () => ptjSettings || DEFAULT_PTJ_CONFIG
+  );
+
+  useEffect(() => {
+    if (ptjSettings) {
+      setLocalPtjConfig(ptjSettings);
+    }
+  }, [ptjSettings]);
+
+  useEffect(() => {
+    if (selectedStrategy === 'ptj_pro') {
+      setShowPtjPro(true);
+    }
+  }, [selectedStrategy]);
+
+  const handleTogglePtjOverlay = useCallback((key: keyof PtjOverlayToggles) => {
+    setPtjOverlayToggles((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+
+  const handleUpdatePtjConfig = useCallback(
+    (partial: Partial<PtjProConfig>) => {
+      setLocalPtjConfig((prev) => ({ ...prev, ...partial }));
+      if (onUpdatePtjSettings) {
+        onUpdatePtjSettings(partial);
+      }
+    },
+    [onUpdatePtjSettings]
+  );
 
   // Sub-pane Panels State
   const [showRsiPane, setShowRsiPane] = useState(false);
@@ -321,6 +438,119 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     };
   }, [cleanCandles]);
 
+  // Real Closed-Candle Non-Repainting Evaluation for Richard Dennis Turtle Trading Pro
+  const effectiveTurtleData = useMemo((): TurtleTradingProData | null => {
+    if (!showTurtlePro && selectedStrategy !== 'turtle_pro') {
+      return null;
+    }
+
+    const tf = Math.floor(Number(timeframe) || 60);
+    const closedMap = new Map<number, { time: number; open: number; high: number; low: number; close: number; volume: number; isClosed: boolean }>();
+
+    if (Array.isArray(candles)) {
+      for (const c of candles) {
+        if (!c || c.isClosed === false) continue;
+        if (c.asset && activeAsset && c.asset.toLowerCase() !== activeAsset.toLowerCase()) continue;
+        if (c.timeframe && tf && Number(c.timeframe) !== tf) continue;
+        let tSec = Math.floor(Number(c.time));
+        if (tSec > 1e11) tSec = Math.floor(tSec / 1000);
+        if (tSec <= 0) continue;
+        const bucket = Math.floor(tSec / tf) * tf;
+        const open = Number(c.open);
+        const close = Number(c.close);
+        const high = Math.max(Number(c.high) || close, open, close);
+        const low = Math.min(Number(c.low) || close, open, close);
+        if (!Number.isFinite(open) || !Number.isFinite(close) || open <= 0 || close <= 0) continue;
+        closedMap.set(bucket, {
+          time: bucket,
+          open,
+          high,
+          low,
+          close,
+          volume: Number(c.volume) > 0 ? Number(c.volume) : 1,
+          isClosed: true,
+        });
+      }
+    }
+
+    const closedCandles = Array.from(closedMap.values()).sort((a, b) => a.time - b.time);
+
+    // Prefer matching server-provided evaluation if available and closed count matches, else compute locally
+    if (
+      turtleData &&
+      turtleData.asset?.toLowerCase() === activeAsset?.toLowerCase() &&
+      Number(turtleData.timeframe) === tf &&
+      turtleData.channelsSeries?.length > 0 &&
+      closedCandles.length <= turtleData.closedBarsCount &&
+      JSON.stringify(turtleData.config) === JSON.stringify(localTurtleConfig)
+    ) {
+      return turtleData;
+    }
+
+    return evaluateTurtleTradingPro(closedCandles, localTurtleConfig, {
+      asset: activeAsset,
+      timeframe: tf,
+      livePrice: currentPrice,
+      closedOnly: true,
+    });
+  }, [showTurtlePro, selectedStrategy, candles, activeAsset, timeframe, turtleData, localTurtleConfig, currentPrice]);
+
+  // Real Closed-Candle Non-Repainting Evaluation for Paul Tudor Jones PRO
+  const effectivePtjData = useMemo((): PtjProData | null => {
+    if (!showPtjPro && selectedStrategy !== 'ptj_pro') {
+      return null;
+    }
+
+    const tf = Math.floor(Number(timeframe) || 60);
+    const closedMap = new Map<number, { time: number; open: number; high: number; low: number; close: number; volume: number; isClosed: boolean }>();
+
+    if (Array.isArray(candles)) {
+      for (const c of candles) {
+        if (!c || c.isClosed === false) continue;
+        if (c.asset && activeAsset && c.asset.toLowerCase() !== activeAsset.toLowerCase()) continue;
+        if (c.timeframe && tf && Number(c.timeframe) !== tf) continue;
+        let tSec = Math.floor(Number(c.time));
+        if (tSec > 1e11) tSec = Math.floor(tSec / 1000);
+        if (tSec <= 0) continue;
+        const bucket = Math.floor(tSec / tf) * tf;
+        const open = Number(c.open);
+        const close = Number(c.close);
+        const high = Math.max(Number(c.high) || close, open, close);
+        const low = Math.min(Number(c.low) || close, open, close);
+        if (!Number.isFinite(open) || !Number.isFinite(close) || open <= 0 || close <= 0) continue;
+        closedMap.set(bucket, {
+          time: bucket,
+          open,
+          high,
+          low,
+          close,
+          volume: Number(c.volume) > 0 ? Number(c.volume) : 1,
+          isClosed: true,
+        });
+      }
+    }
+
+    const closedCandles = Array.from(closedMap.values()).sort((a, b) => a.time - b.time);
+
+    if (
+      ptjData &&
+      ptjData.asset?.toLowerCase() === activeAsset?.toLowerCase() &&
+      Number(ptjData.timeframe) === tf &&
+      ptjData.overlaySeries?.length > 0 &&
+      closedCandles.length <= ptjData.closedBarsCount &&
+      JSON.stringify(ptjData.config) === JSON.stringify(localPtjConfig)
+    ) {
+      return ptjData;
+    }
+
+    return evaluatePtjPro(closedCandles, localPtjConfig, {
+      asset: activeAsset,
+      timeframe: tf,
+      livePrice: currentPrice,
+      closedOnly: true,
+    });
+  }, [showPtjPro, selectedStrategy, candles, activeAsset, timeframe, ptjData, localPtjConfig, currentPrice]);
+
   // Initialize Lightweight Chart Instance
   useEffect(() => {
     if (!chartContainerRef.current) return;
@@ -335,7 +565,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         background: { color: '#06090F' },
         textColor: '#94a3b8',
         fontSize: 11,
-        fontFamily: 'JetBrains Mono, Plus Jakarta Sans, system-ui, -apple-system, sans-serif',
+        fontFamily: 'Cairo, JetBrains Mono, Plus Jakarta Sans, system-ui, -apple-system, sans-serif',
       },
       grid: {
         vertLines: { color: 'rgba(255, 255, 255, 0.045)', style: LineStyle.Dotted },
@@ -405,21 +635,21 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       color: '#38bdf8',
       lineWidth: 2,
       priceScaleId: 'right',
-      title: 'EMA 9',
+      title: isAr ? 'متوسط أسي 9' : 'EMA 9',
     });
 
     const emaSlowSeries = chart.addSeries(LineSeries, {
       color: '#f59e0b',
       lineWidth: 2,
       priceScaleId: 'right',
-      title: 'EMA 21',
+      title: isAr ? 'متوسط أسي 21' : 'EMA 21',
     });
 
     const smaSeries = chart.addSeries(LineSeries, {
       color: '#a855f7',
       lineWidth: 2,
       priceScaleId: 'right',
-      title: 'SMA 50',
+      title: isAr ? 'متوسط بسيط 50' : 'SMA 50',
     });
 
     const bbUpperSeries = chart.addSeries(LineSeries, {
@@ -443,6 +673,98 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       priceScaleId: 'right',
     });
 
+    // 4. Turtle Trading Pro Donchian & Exit Channel Series
+    const dc20UpperSeries = chart.addSeries(LineSeries, {
+      color: 'rgba(56, 189, 248, 0.85)',
+      lineWidth: 1,
+      lineStyle: LineStyle.Solid,
+      priceScaleId: 'right',
+      title: isAr ? 'دونشيان 20 أعلى' : 'DC20 High',
+      lastValueVisible: false,
+      priceLineVisible: false,
+    });
+
+    const dc20LowerSeries = chart.addSeries(LineSeries, {
+      color: 'rgba(56, 189, 248, 0.85)',
+      lineWidth: 1,
+      lineStyle: LineStyle.Solid,
+      priceScaleId: 'right',
+      title: isAr ? 'دونشيان 20 أدنى' : 'DC20 Low',
+      lastValueVisible: false,
+      priceLineVisible: false,
+    });
+
+    const dc55UpperSeries = chart.addSeries(LineSeries, {
+      color: 'rgba(245, 158, 11, 0.85)',
+      lineWidth: 2,
+      lineStyle: LineStyle.Dashed,
+      priceScaleId: 'right',
+      title: isAr ? 'دونشيان 55 أعلى' : 'DC55 High',
+      lastValueVisible: false,
+      priceLineVisible: false,
+    });
+
+    const dc55LowerSeries = chart.addSeries(LineSeries, {
+      color: 'rgba(245, 158, 11, 0.85)',
+      lineWidth: 2,
+      lineStyle: LineStyle.Dashed,
+      priceScaleId: 'right',
+      title: isAr ? 'دونشيان 55 أدنى' : 'DC55 Low',
+      lastValueVisible: false,
+      priceLineVisible: false,
+    });
+
+    const turtleExitSeries = chart.addSeries(LineSeries, {
+      color: 'rgba(192, 132, 252, 0.9)',
+      lineWidth: 1,
+      lineStyle: LineStyle.Dotted,
+      priceScaleId: 'right',
+      title: isAr ? 'خروج السلاحف' : 'Turtle Exit',
+      lastValueVisible: false,
+      priceLineVisible: false,
+    });
+
+    // 5. Paul Tudor Jones PRO Overlay Series (SMA 200, EMA 50, Confirmed Swings)
+    const ptjSma200Series = chart.addSeries(LineSeries, {
+      color: '#f59e0b',
+      lineWidth: 2,
+      lineStyle: LineStyle.Solid,
+      priceScaleId: 'right',
+      title: isAr ? 'PTJ متوسط 200' : 'PTJ SMA 200',
+      lastValueVisible: false,
+      priceLineVisible: false,
+    });
+
+    const ptjEma50Series = chart.addSeries(LineSeries, {
+      color: '#38bdf8',
+      lineWidth: 2,
+      lineStyle: LineStyle.Solid,
+      priceScaleId: 'right',
+      title: isAr ? 'PTJ متوسط 50' : 'PTJ EMA 50',
+      lastValueVisible: false,
+      priceLineVisible: false,
+    });
+
+    const ptjSwingHighSeries = chart.addSeries(LineSeries, {
+      color: 'rgba(244, 63, 94, 0.65)',
+      lineWidth: 1,
+      lineStyle: LineStyle.Dotted,
+      priceScaleId: 'right',
+      title: isAr ? 'قمة PTJ' : 'PTJ Swing H',
+      lastValueVisible: false,
+      priceLineVisible: false,
+    });
+
+    const ptjSwingLowSeries = chart.addSeries(LineSeries, {
+      color: 'rgba(16, 185, 129, 0.65)',
+      lineWidth: 1,
+      lineStyle: LineStyle.Dotted,
+      priceScaleId: 'right',
+      title: isAr ? 'قاع PTJ' : 'PTJ Swing L',
+      lastValueVisible: false,
+      priceLineVisible: false,
+    });
+
     // Store references
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
@@ -453,6 +775,15 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     bbUpperSeriesRef.current = bbUpperSeries;
     bbMiddleSeriesRef.current = bbMiddleSeries;
     bbLowerSeriesRef.current = bbLowerSeries;
+    dc20UpperSeriesRef.current = dc20UpperSeries;
+    dc20LowerSeriesRef.current = dc20LowerSeries;
+    dc55UpperSeriesRef.current = dc55UpperSeries;
+    dc55LowerSeriesRef.current = dc55LowerSeries;
+    turtleExitSeriesRef.current = turtleExitSeries;
+    ptjSma200SeriesRef.current = ptjSma200Series;
+    ptjEma50SeriesRef.current = ptjEma50Series;
+    ptjSwingHighSeriesRef.current = ptjSwingHighSeries;
+    ptjSwingLowSeriesRef.current = ptjSwingLowSeries;
     lastFullLoadKeyRef.current = '';
 
     // Crosshair tooltip listener
@@ -517,13 +848,37 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       chartRef.current = null;
       candleSeriesRef.current = null;
       volumeSeriesRef.current = null;
+      dc20UpperSeriesRef.current = null;
+      dc20LowerSeriesRef.current = null;
+      dc55UpperSeriesRef.current = null;
+      dc55LowerSeriesRef.current = null;
+      turtleExitSeriesRef.current = null;
       markersPrimitiveRef.current = null;
+      turtlePriceLinesRef.current = [];
       lastCandlesCountRef.current = 0;
       lastCandleTimestampRef.current = 0;
       lastAssetRef.current = '';
       lastTimeframeRef.current = 0;
     };
   }, [timeframe, digits]);
+
+  // Dynamically update series price-scale titles when language changes
+  useEffect(() => {
+    try {
+      emaFastSeriesRef.current?.applyOptions({ title: isAr ? 'متوسط أسي 9' : 'EMA 9' });
+      emaSlowSeriesRef.current?.applyOptions({ title: isAr ? 'متوسط أسي 21' : 'EMA 21' });
+      smaSeriesRef.current?.applyOptions({ title: isAr ? 'متوسط بسيط 50' : 'SMA 50' });
+      dc20UpperSeriesRef.current?.applyOptions({ title: isAr ? 'دونشيان 20 أعلى' : 'DC20 High' });
+      dc20LowerSeriesRef.current?.applyOptions({ title: isAr ? 'دونشيان 20 أدنى' : 'DC20 Low' });
+      dc55UpperSeriesRef.current?.applyOptions({ title: isAr ? 'دونشيان 55 أعلى' : 'DC55 High' });
+      dc55LowerSeriesRef.current?.applyOptions({ title: isAr ? 'دونشيان 55 أدنى' : 'DC55 Low' });
+      turtleExitSeriesRef.current?.applyOptions({ title: isAr ? 'خروج السلاحف' : 'Turtle Exit' });
+      ptjSma200SeriesRef.current?.applyOptions({ title: isAr ? 'PTJ متوسط 200' : 'PTJ SMA 200' });
+      ptjEma50SeriesRef.current?.applyOptions({ title: isAr ? 'PTJ متوسط 50' : 'PTJ EMA 50' });
+      ptjSwingHighSeriesRef.current?.applyOptions({ title: isAr ? 'قمة PTJ' : 'PTJ Swing H' });
+      ptjSwingLowSeriesRef.current?.applyOptions({ title: isAr ? 'قاع PTJ' : 'PTJ Swing L' });
+    } catch {}
+  }, [isAr]);
 
   // Synchronize Candles & Volume to Chart (Immutable Closed + Live Forming Updates)
   useEffect(() => {
@@ -674,12 +1029,12 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           lineWidth: 1,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
-          title: `${isRes ? 'RES' : 'SUP'} ${typeof lvl.price === 'number' ? lvl.price.toFixed(digits) : lvl.price}`,
+          title: `${isRes ? (isAr ? 'مقاومة' : 'RES') : (isAr ? 'دعم' : 'SUP')} ${typeof lvl.price === 'number' ? lvl.price.toFixed(digits) : lvl.price}`,
         });
         priceLinesRef.current.push(pl);
       } catch {}
     }
-  }, [activeLevels, showLevels, digits]);
+  }, [activeLevels, showLevels, digits, isAr]);
 
   // Synchronize W.D. Gann Levels & 1x1 Angle Price Lines
   useEffect(() => {
@@ -710,7 +1065,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               lineWidth: isEq ? 2 : 1,
               lineStyle: isEq ? LineStyle.Solid : LineStyle.Dashed,
               axisLabelVisible: true,
-              title: `GANN ${gl.fraction ? gl.fraction.split(' ')[0] : ''} ${gl.price.toFixed(digits)}`,
+              title: `${isAr ? 'جان' : 'GANN'} ${gl.fraction ? gl.fraction.split(' ')[0] : ''} ${gl.price.toFixed(digits)}`,
             });
             gannPriceLinesRef.current.push(pl);
           } catch {}
@@ -728,12 +1083,12 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           lineWidth: 2,
           lineStyle: LineStyle.LargeDashed,
           axisLabelVisible: true,
-          title: `GANN 1x1 ${angle1x1.currentValue.toFixed(digits)}`,
+          title: `${isAr ? 'جان 1×1' : 'GANN 1x1'} ${angle1x1.currentValue.toFixed(digits)}`,
         });
         gannPriceLinesRef.current.push(pl);
       } catch {}
     }
-  }, [gannData, showGann, digits]);
+  }, [gannData, showGann, digits, isAr]);
 
   // Synchronize Nicolas Darvas Box Boundary Price Lines
   useEffect(() => {
@@ -759,7 +1114,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         lineWidth: 2,
         lineStyle: LineStyle.Solid,
         axisLabelVisible: true,
-        title: `DARVAS TOP ${box.upper.toFixed(digits)} ${box.isConfirmed ? '(CONFIRMED)' : '(FORMING)'}`,
+        title: isAr
+          ? `سقف دارفاس ${box.upper.toFixed(digits)} ${box.isConfirmed ? '(مؤكد)' : '(قيد التكوين)'}`
+          : `DARVAS TOP ${box.upper.toFixed(digits)} ${box.isConfirmed ? '(CONFIRMED)' : '(FORMING)'}`,
       });
       darvasPriceLinesRef.current.push(topPl);
 
@@ -769,11 +1126,270 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         lineWidth: 2,
         lineStyle: LineStyle.Solid,
         axisLabelVisible: true,
-        title: `DARVAS BOTTOM ${box.lower.toFixed(digits)}`,
+        title: isAr
+          ? `قاع دارفاس ${box.lower.toFixed(digits)}`
+          : `DARVAS BOTTOM ${box.lower.toFixed(digits)}`,
       });
       darvasPriceLinesRef.current.push(botPl);
     } catch {}
-  }, [darvasData, showDarvas, digits]);
+  }, [darvasData, showDarvas, digits, isAr]);
+
+  // Synchronize Richard Dennis Turtle Trading Pro Channels & Active Position Price Lines
+  useEffect(() => {
+    const candleSeries = candleSeriesRef.current;
+    const dc20U = dc20UpperSeriesRef.current;
+    const dc20L = dc20LowerSeriesRef.current;
+    const dc55U = dc55UpperSeriesRef.current;
+    const dc55L = dc55LowerSeriesRef.current;
+    const exitLine = turtleExitSeriesRef.current;
+
+    if (!candleSeries || !dc20U || !dc20L || !dc55U || !dc55L || !exitLine) return;
+
+    // Clear previous Turtle position price lines
+    for (const pl of turtlePriceLinesRef.current) {
+      try {
+        candleSeries.removePriceLine(pl);
+      } catch {}
+    }
+    turtlePriceLinesRef.current = [];
+
+    if (!showTurtlePro || !effectiveTurtleData || !effectiveTurtleData.dataReady) {
+      dc20U.setData([]);
+      dc20L.setData([]);
+      dc55U.setData([]);
+      dc55L.setData([]);
+      exitLine.setData([]);
+      return;
+    }
+
+    const seriesPoints = effectiveTurtleData.channelsSeries || [];
+
+    if (turtleOverlayToggles.showDc20) {
+      dc20U.setData(
+        seriesPoints
+          .filter((p) => typeof p.dc20High === 'number')
+          .map((p) => ({ time: p.time as UTCTimestamp, value: p.dc20High as number }))
+      );
+      dc20L.setData(
+        seriesPoints
+          .filter((p) => typeof p.dc20Low === 'number')
+          .map((p) => ({ time: p.time as UTCTimestamp, value: p.dc20Low as number }))
+      );
+    } else {
+      dc20U.setData([]);
+      dc20L.setData([]);
+    }
+
+    if (turtleOverlayToggles.showDc55) {
+      dc55U.setData(
+        seriesPoints
+          .filter((p) => typeof p.dc55High === 'number')
+          .map((p) => ({ time: p.time as UTCTimestamp, value: p.dc55High as number }))
+      );
+      dc55L.setData(
+        seriesPoints
+          .filter((p) => typeof p.dc55Low === 'number')
+          .map((p) => ({ time: p.time as UTCTimestamp, value: p.dc55Low as number }))
+      );
+    } else {
+      dc55U.setData([]);
+      dc55L.setData([]);
+    }
+
+    if (turtleOverlayToggles.showExit) {
+      exitLine.setData(
+        seriesPoints
+          .filter((p) => typeof p.exitLine === 'number')
+          .map((p) => ({ time: p.time as UTCTimestamp, value: p.exitLine as number }))
+      );
+    } else {
+      exitLine.setData([]);
+    }
+
+    // Strict Zero-Fake-Lines Rule: Only draw Entry, SL, Pyramid, Exit, and TP price lines when an actual trade is open
+    const pos = effectiveTurtleData.position;
+    if (turtleOverlayToggles.showTradeLines && pos && pos.status !== 'FLAT') {
+      try {
+        if (typeof pos.avgEntryPrice === 'number') {
+          turtlePriceLinesRef.current.push(
+            candleSeries.createPriceLine({
+              price: pos.avgEntryPrice,
+              color: '#10b981',
+              lineWidth: 2,
+              lineStyle: LineStyle.Solid,
+              axisLabelVisible: true,
+              title: isAr
+                ? `دخول السلاحف (${pos.units}و) ${pos.avgEntryPrice.toFixed(digits)}`
+                : `TURTLE ENTRY (${pos.units}U) ${pos.avgEntryPrice.toFixed(digits)}`,
+            })
+          );
+        }
+        if (typeof pos.stopLossPrice === 'number') {
+          turtlePriceLinesRef.current.push(
+            candleSeries.createPriceLine({
+              price: pos.stopLossPrice,
+              color: '#f43f5e',
+              lineWidth: 2,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: isAr
+                ? `وقف السلاحف (2N) ${pos.stopLossPrice.toFixed(digits)}`
+                : `TURTLE SL (2N) ${pos.stopLossPrice.toFixed(digits)}`,
+            })
+          );
+        }
+        if (typeof pos.nextPyramidPrice === 'number') {
+          turtlePriceLinesRef.current.push(
+            candleSeries.createPriceLine({
+              price: pos.nextPyramidPrice,
+              color: '#38bdf8',
+              lineWidth: 1,
+              lineStyle: LineStyle.Dotted,
+              axisLabelVisible: true,
+              title: isAr
+                ? `وحدة تعزيز +0.5N ${pos.nextPyramidPrice.toFixed(digits)}`
+                : `NEXT UNIT +0.5N ${pos.nextPyramidPrice.toFixed(digits)}`,
+            })
+          );
+        }
+        if (typeof pos.takeProfitPrice === 'number') {
+          turtlePriceLinesRef.current.push(
+            candleSeries.createPriceLine({
+              price: pos.takeProfitPrice,
+              color: '#f59e0b',
+              lineWidth: 1,
+              lineStyle: LineStyle.LargeDashed,
+              axisLabelVisible: true,
+              title: isAr
+                ? `هدف السلاحف ${pos.takeProfitPrice.toFixed(digits)}`
+                : `TURTLE TP ${pos.takeProfitPrice.toFixed(digits)}`,
+            })
+          );
+        }
+      } catch {}
+    }
+  }, [effectiveTurtleData, showTurtlePro, turtleOverlayToggles, digits, isAr]);
+
+  // Synchronize Paul Tudor Jones PRO Overlays (SMA 200, EMA 50, Swings) & Active Position Price Lines
+  useEffect(() => {
+    const candleSeries = candleSeriesRef.current;
+    const sma200Line = ptjSma200SeriesRef.current;
+    const ema50Line = ptjEma50SeriesRef.current;
+    const swingHighLine = ptjSwingHighSeriesRef.current;
+    const swingLowLine = ptjSwingLowSeriesRef.current;
+
+    if (!candleSeries || !sma200Line || !ema50Line || !swingHighLine || !swingLowLine) return;
+
+    for (const pl of ptjPriceLinesRef.current) {
+      try {
+        candleSeries.removePriceLine(pl);
+      } catch {}
+    }
+    ptjPriceLinesRef.current = [];
+
+    if (!showPtjPro || !effectivePtjData || !effectivePtjData.dataReady) {
+      sma200Line.setData([]);
+      ema50Line.setData([]);
+      swingHighLine.setData([]);
+      swingLowLine.setData([]);
+      return;
+    }
+
+    const pts = effectivePtjData.overlaySeries || [];
+
+    if (ptjOverlayToggles.showSma200) {
+      sma200Line.setData(
+        pts.filter((p) => typeof p.sma200 === 'number').map((p) => ({ time: p.time as UTCTimestamp, value: p.sma200 as number }))
+      );
+    } else {
+      sma200Line.setData([]);
+    }
+
+    if (ptjOverlayToggles.showEma50) {
+      ema50Line.setData(
+        pts.filter((p) => typeof p.ema50 === 'number').map((p) => ({ time: p.time as UTCTimestamp, value: p.ema50 as number }))
+      );
+    } else {
+      ema50Line.setData([]);
+    }
+
+    if (ptjOverlayToggles.showSwings) {
+      swingHighLine.setData(
+        pts.filter((p) => typeof p.swingHigh === 'number').map((p) => ({ time: p.time as UTCTimestamp, value: p.swingHigh as number }))
+      );
+      swingLowLine.setData(
+        pts.filter((p) => typeof p.swingLow === 'number').map((p) => ({ time: p.time as UTCTimestamp, value: p.swingLow as number }))
+      );
+    } else {
+      swingHighLine.setData([]);
+      swingLowLine.setData([]);
+    }
+
+    // Strict Zero-Fake-Lines Rule: Only draw ENTRY, SL, TP1..TP4 lines when an actual trade is open
+    const pos = effectivePtjData.position;
+    if (ptjOverlayToggles.showTradeLines && pos && pos.status !== 'FLAT') {
+      try {
+        if (typeof pos.entryPrice === 'number') {
+          ptjPriceLinesRef.current.push(
+            candleSeries.createPriceLine({
+              price: pos.entryPrice,
+              color: '#38bdf8',
+              lineWidth: 2,
+              lineStyle: LineStyle.Solid,
+              axisLabelVisible: true,
+              title: isAr
+                ? `دخول PTJ ${pos.entryPrice.toFixed(digits)}`
+                : `PTJ ENTRY ${pos.entryPrice.toFixed(digits)}`,
+            })
+          );
+        }
+        if (typeof pos.stopLossPrice === 'number') {
+          const stageAr =
+            pos.trailingStage === 'INITIAL SL'
+              ? 'أساسي'
+              : pos.trailingStage === 'BE (1R)'
+              ? 'تعادل'
+              : pos.trailingStage === 'LOCK +1R (2R)'
+              ? 'تأمين +1R'
+              : pos.trailingStage === 'TRAIL +2R (3R)'
+              ? 'تتبع +2R'
+              : pos.trailingStage;
+          ptjPriceLinesRef.current.push(
+            candleSeries.createPriceLine({
+              price: pos.stopLossPrice,
+              color: '#f43f5e',
+              lineWidth: 2,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: isAr
+                ? `وقف PTJ (${stageAr}) ${pos.stopLossPrice.toFixed(digits)}`
+                : `PTJ SL (${pos.trailingStage}) ${pos.stopLossPrice.toFixed(digits)}`,
+            })
+          );
+        }
+        const tps = [
+          { val: pos.tp1Price, label: isAr ? `هدف 1 (${effectivePtjData.config.tp1R}R)` : `TP1 (${effectivePtjData.config.tp1R}R)`, color: '#10b981' },
+          { val: pos.tp2Price, label: isAr ? `هدف 2 (${effectivePtjData.config.tp2R}R)` : `TP2 (${effectivePtjData.config.tp2R}R)`, color: '#10b981' },
+          { val: pos.tp3Price, label: isAr ? `هدف 3 (${effectivePtjData.config.tp3R}R)` : `TP3 (${effectivePtjData.config.tp3R}R)`, color: '#34d399' },
+          { val: pos.tp4Price, label: isAr ? `هدف 4 (${effectivePtjData.config.tp4R}R)` : `TP4 (${effectivePtjData.config.tp4R}R)`, color: '#f59e0b' },
+        ];
+        for (const tp of tps) {
+          if (typeof tp.val === 'number') {
+            ptjPriceLinesRef.current.push(
+              candleSeries.createPriceLine({
+                price: tp.val,
+                color: tp.color,
+                lineWidth: 1,
+                lineStyle: LineStyle.Dotted,
+                axisLabelVisible: true,
+                title: `${tp.label} ${tp.val.toFixed(digits)}`,
+              })
+            );
+          }
+        }
+      } catch {}
+    }
+  }, [effectivePtjData, showPtjPro, ptjOverlayToggles, digits, isAr]);
 
   // Synchronize Signal Markers, Elliott Wave Markers, and Darvas Breakout Markers
   useEffect(() => {
@@ -796,7 +1412,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           position: isPeak ? 'aboveBar' : 'belowBar',
           color: '#38bdf8',
           shape: isPeak ? 'arrowDown' : 'arrowUp',
-          text: `W${w.label}`,
+          text: isAr ? `م${w.label}` : `W${w.label}`,
         });
       }
     }
@@ -812,7 +1428,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           position: isUpBreak ? 'belowBar' : 'aboveBar',
           color: isUpBreak ? '#10b981' : '#f43f5e',
           shape: isUpBreak ? 'arrowUp' : 'arrowDown',
-          text: `DARVAS ${isUpBreak ? 'BREAKOUT' : 'BREAKDOWN'}`,
+          text: isAr
+            ? `دارفاس ${isUpBreak ? 'اختراق صاعد' : 'كسر هابط'}`
+            : `DARVAS ${isUpBreak ? 'BREAKOUT' : 'BREAKDOWN'}`,
         });
       }
     }
@@ -885,7 +1503,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
         if (targetTime !== null) {
           const confidence = sig.actualConfidence ?? sig.confidence ?? Math.round((sig.strength || 0) * 100);
-          const text = `${isUp ? 'UP' : 'DOWN'} ${Math.round(confidence)}%`;
+          const text = isAr
+            ? `${isUp ? 'صعود' : 'هبوط'} ${Math.round(confidence)}%`
+            : `${isUp ? 'UP' : 'DOWN'} ${Math.round(confidence)}%`;
 
           signalMarkersByTime.set(targetTime, {
             time: targetTime as UTCTimestamp,
@@ -935,18 +1555,123 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             position: isCall ? 'belowBar' : 'aboveBar',
             color: isWin ? '#10b981' : '#f43f5e',
             shape: isCall ? 'arrowUp' : 'arrowDown',
-            text: `${isWin ? 'WIN' : 'LOSS'} ${pnlStr}`,
+            text: `${isWin ? (isAr ? 'ربح' : 'WIN') : (isAr ? 'خسارة' : 'LOSS')} ${pnlStr}`,
             size: 2,
           });
         }
       }
     }
 
-    // Deduplicate by timestamp and order chronologically for lightweight-charts
-    const uniqueMarkersMap = new Map<number, SeriesMarker<UTCTimestamp>>();
+    // 6. Incorporate Richard Dennis Turtle Trading Pro Historical & Active Events
+    if (showTurtlePro && effectiveTurtleData?.historicalEvents && effectiveTurtleData.historicalEvents.length > 0 && candleTimes.length > 0) {
+      for (const ev of effectiveTurtleData.historicalEvents.slice(-60)) {
+        if (!ev || !ev.time) continue;
+        let tSec = ev.time > 1e11 ? Math.floor(ev.time / 1000) : Math.floor(ev.time);
+        const snapped = Math.floor(tSec / timeframe) * timeframe;
+        const targetTime = candleTimeSet.has(snapped) ? snapped : candleTimeSet.has(tSec) ? tSec : null;
+        if (targetTime === null) continue;
+
+        if (ev.eventType === 'BUY_S1' || ev.eventType === 'BUY_S2') {
+          markers.push({
+            time: targetTime as UTCTimestamp,
+            position: 'belowBar',
+            color: '#10b981',
+            shape: 'arrowUp',
+            text: isAr
+              ? (ev.eventType === 'BUY_S1' ? 'شراء ن1' : 'شراء ن2')
+              : (ev.eventType === 'BUY_S1' ? 'BUY S1' : 'BUY S2'),
+            size: 2,
+          });
+        } else if (ev.eventType === 'SELL_S1' || ev.eventType === 'SELL_S2') {
+          markers.push({
+            time: targetTime as UTCTimestamp,
+            position: 'aboveBar',
+            color: '#f43f5e',
+            shape: 'arrowDown',
+            text: isAr
+              ? (ev.eventType === 'SELL_S1' ? 'بيع ن1' : 'بيع ن2')
+              : (ev.eventType === 'SELL_S1' ? 'SELL S1' : 'SELL S2'),
+            size: 2,
+          });
+        } else if (ev.eventType === 'ADD_UNIT') {
+          markers.push({
+            time: targetTime as UTCTimestamp,
+            position: 'belowBar',
+            color: '#38bdf8',
+            shape: 'circle',
+            text: isAr ? `+و${ev.unit || ''}` : `+U${ev.unit || ''}`,
+            size: 1,
+          });
+        } else if (ev.eventType === 'EXIT' || ev.eventType === 'SL') {
+          markers.push({
+            time: targetTime as UTCTimestamp,
+            position: 'aboveBar',
+            color: ev.eventType === 'SL' ? '#f43f5e' : '#c084fc',
+            shape: 'circle',
+            text: isAr
+              ? (ev.eventType === 'SL' ? 'وقف 2N' : 'خروج')
+              : (ev.eventType === 'SL' ? 'SL 2N' : 'EXIT'),
+            size: 1,
+          });
+        }
+      }
+    }
+
+    // 7. Incorporate Paul Tudor Jones PRO Historical & Active Events
+    if (showPtjPro && effectivePtjData?.historicalEvents && effectivePtjData.historicalEvents.length > 0 && candleTimes.length > 0) {
+      for (const ev of effectivePtjData.historicalEvents.slice(-70)) {
+        if (!ev || !ev.time) continue;
+        let tSec = ev.time > 1e11 ? Math.floor(ev.time / 1000) : Math.floor(ev.time);
+        const snapped = Math.floor(tSec / timeframe) * timeframe;
+        const targetTime = candleTimeSet.has(snapped) ? snapped : candleTimeSet.has(tSec) ? tSec : null;
+        if (targetTime === null) continue;
+
+        if (ev.eventType === 'BUY') {
+          markers.push({
+            time: targetTime as UTCTimestamp,
+            position: 'belowBar',
+            color: '#10b981',
+            shape: 'arrowUp',
+            text: isAr ? `شراء PTJ (${ev.score ?? ''})` : `PTJ BUY (${ev.score ?? ''})`,
+            size: 2,
+          });
+        } else if (ev.eventType === 'SELL') {
+          markers.push({
+            time: targetTime as UTCTimestamp,
+            position: 'aboveBar',
+            color: '#f43f5e',
+            shape: 'arrowDown',
+            text: isAr ? `بيع PTJ (${ev.score ?? ''})` : `PTJ SELL (${ev.score ?? ''})`,
+            size: 2,
+          });
+        } else if (ev.eventType === 'TP1' || ev.eventType === 'TP2' || ev.eventType === 'TP3' || ev.eventType === 'TP4') {
+          const tpLabelAr = ev.eventType === 'TP1' ? 'هدف 1' : ev.eventType === 'TP2' ? 'هدف 2' : ev.eventType === 'TP3' ? 'هدف 3' : 'هدف 4';
+          markers.push({
+            time: targetTime as UTCTimestamp,
+            position: 'aboveBar',
+            color: ev.eventType === 'TP4' ? '#f59e0b' : '#34d399',
+            shape: 'circle',
+            text: isAr ? tpLabelAr : ev.eventType,
+            size: 1,
+          });
+        } else if (ev.eventType === 'BE' || ev.eventType === 'SL') {
+          markers.push({
+            time: targetTime as UTCTimestamp,
+            position: 'aboveBar',
+            color: ev.eventType === 'SL' ? '#f43f5e' : '#38bdf8',
+            shape: 'circle',
+            text: isAr ? (ev.eventType === 'BE' ? 'تعادل' : 'وقف') : (ev.eventType === 'BE' ? 'BE' : 'SL'),
+            size: 1,
+          });
+        }
+      }
+    }
+
+    // Deduplicate identical markers and order strictly chronologically for lightweight-charts
+    const uniqueMarkersMap = new Map<string, SeriesMarker<UTCTimestamp>>();
     for (const m of markers) {
       if (m && typeof m.time === 'number') {
-        uniqueMarkersMap.set(m.time, m);
+        uniqueMarkersMap.set(`${m.time}:${m.position}:${m.text}`, m);
       }
     }
     const sortedMarkers = Array.from(uniqueMarkersMap.values()).sort((a, b) => (a.time as number) - (b.time as number));
@@ -973,7 +1698,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         markersPrimitiveRef.current = createSeriesMarkers(candleSeries, sortedMarkers);
       } catch {}
     }
-  }, [recentSignals, activeSignal, cleanCandles, timeframe, elliottData, darvasData, showElliott, showDarvas, backtestOverlayTrades]);
+  }, [recentSignals, activeSignal, cleanCandles, timeframe, elliottData, darvasData, showElliott, showDarvas, backtestOverlayTrades, showTurtlePro, effectiveTurtleData, showPtjPro, effectivePtjData, isAr]);
 
   // Controls Handlers
   const handleZoomIn = useCallback(() => {
@@ -1032,17 +1757,17 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                   : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
               }`}
             >
-              {isOtc ? 'OTC' : 'MARKET'}
+              {isOtc ? 'OTC' : (isAr ? 'سوق حقيقي' : 'MARKET')}
             </span>
             {cleanCandles.length > 0 && dataStatus !== 'NO REAL DATA' && dataStatus !== 'STALE' ? (
               <span className="hidden md:inline-flex items-center gap-1.5 px-2 py-0.5 text-[9px] font-bold rounded tracking-wider bg-emerald-500/10 text-emerald-300 border border-emerald-500/25 shrink-0">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                REAL MARKET DATA · {(cleanCandles[0] as any)?.source || (isOtc ? 'Pocket Option OTC Feed' : 'Pocket Option Real Feed')}
+                {isAr ? 'بيانات سوق حقيقية' : 'REAL MARKET DATA'} · {(cleanCandles[0] as any)?.source || (isAr ? (isOtc ? 'بث OTC مباشر' : 'بث Pocket Option الحقيقي') : (isOtc ? 'Pocket Option OTC Feed' : 'Pocket Option Real Feed'))}
               </span>
             ) : (
               <span className="hidden md:inline-flex items-center gap-1.5 px-2 py-0.5 text-[9px] font-bold rounded tracking-wider bg-rose-500/10 text-rose-300 border border-rose-500/25 shrink-0">
                 <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
-                NO REAL DATA · WAITING
+                {isAr ? 'لا توجد بيانات حقيقية · انتظار' : 'NO REAL DATA · WAITING'}
               </span>
             )}
           </div>
@@ -1050,7 +1775,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           {/* Current Live Price Display */}
           {typeof currentPrice === 'number' && !isNaN(currentPrice) && (
             <div className="flex items-center gap-1.5 font-mono tabular-nums text-xs sm:text-base font-black text-slate-100 sabaa-well px-2.5 py-1 rounded-lg shrink-0">
-              <span className="text-slate-500 text-[10px] sm:text-xs">P:</span>
+              <span className="text-slate-500 text-[10px] sm:text-xs">{isAr ? 'السعر:' : 'P:'}</span>
               <span className="text-emerald-400">{currentPrice.toFixed(digits)}</span>
             </div>
           )}
@@ -1065,7 +1790,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               }`}
               title={isRTL ? 'شروط دخول الصفقة متوفرة الآن' : 'Trade Entry Conditions Met'}
             >
-              <span>{activeSignal.type === 'UP' ? '▲ CALL / UP' : '▼ PUT / DOWN'}</span>
+              <span>{activeSignal.type === 'UP' ? (isAr ? '▲ شراء / صعود' : '▲ CALL / UP') : (isAr ? '▼ بيع / هبوط' : '▼ PUT / DOWN')}</span>
               <span className="font-extrabold">
                 {activeSignal.actualConfidence ?? activeSignal.confidence ?? Math.round((activeSignal.strength || 0) * 100)}%
               </span>
@@ -1075,8 +1800,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           {/* Countdown timer */}
           <div className="hidden sm:flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-slate-400 sabaa-well px-2.5 py-1 rounded-lg shrink-0">
             <Clock className="w-3 h-3 text-amber-400" />
-            <span>CLOSE:</span>
-            <span className="font-bold text-amber-300">{countdown}s</span>
+            <span>{isAr ? 'الإغلاق:' : 'CLOSE:'}</span>
+            <span className="font-bold text-amber-300">{countdown}{isAr ? 'ث' : 's'}</span>
           </div>
         </div>
 
@@ -1118,7 +1843,15 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                   : 'bg-rose-400'
               }`}
             />
-            <span className="text-slate-300">{dataStatus}</span>
+            <span className="text-slate-300">
+              {isAr
+                ? dataStatus === 'LIVE'
+                  ? 'مباشر'
+                  : dataStatus === 'STALE'
+                  ? 'متأخر'
+                  : 'بدون بيانات'
+                : dataStatus}
+            </span>
           </div>
 
           {/* Zoom & Action Buttons */}
@@ -1126,28 +1859,28 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             <button
               onClick={handleZoomIn}
               className="p-1.5 rounded text-slate-400 hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
-              title="Zoom In"
+              title={t('chart.zoomIn', 'Zoom In')}
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={handleZoomOut}
               className="p-1.5 rounded text-slate-400 hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
-              title="Zoom Out"
+              title={t('chart.zoomOut', 'Zoom Out')}
             >
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={handleResetZoom}
               className="p-1.5 rounded text-slate-400 hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
-              title="Fit View / Reset"
+              title={t('chart.resetView', 'Fit View / Reset')}
             >
               <RotateCcw className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={toggleFullscreen}
               className="p-1.5 rounded text-slate-400 hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
-              title="Toggle Fullscreen"
+              title={t('chart.fullscreen', 'Toggle Fullscreen')}
             >
               {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
             </button>
@@ -1158,9 +1891,33 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                   ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                   : 'text-slate-400 hover:text-white hover:bg-white/[0.06]'
               }`}
-              title="Diagnostics"
+              title={t('chart.diagnostics', 'Diagnostics')}
             >
               <Terminal className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => setShowTurtlePro((v) => !v)}
+              className={`px-2 py-1 rounded text-[10px] font-mono font-bold transition-colors flex items-center gap-1 cursor-pointer ${
+                showTurtlePro
+                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                  : 'text-slate-400 hover:text-white hover:bg-white/[0.06]'
+              }`}
+              title={isRTL ? 'لوحة وخطوط استراتيجية السلاحف (Richard Dennis Turtle Pro)' : 'Toggle Richard Dennis Turtle Trading Pro Overlays & Dashboard'}
+            >
+              <ShieldCheck className="w-3 h-3 text-amber-400" />
+              <span>{isAr ? 'السلاحف PRO' : 'TURTLE PRO'}</span>
+            </button>
+            <button
+              onClick={() => setShowPtjPro((v) => !v)}
+              className={`px-2 py-1 rounded text-[10px] font-mono font-bold transition-colors flex items-center gap-1 cursor-pointer ${
+                showPtjPro
+                  ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                  : 'text-slate-400 hover:text-white hover:bg-white/[0.06]'
+              }`}
+              title={isRTL ? 'لوحة وخطوط استراتيجية Paul Tudor Jones PRO' : 'Toggle Paul Tudor Jones PRO Overlays & Dashboard'}
+            >
+              <TrendingUp className="w-3 h-3 text-sky-400" />
+              <span>{isAr ? 'جونز PTJ PRO' : 'PTJ PRO'}</span>
             </button>
             <button
               onClick={() => setShowCandleTable(!showCandleTable)}
@@ -1169,10 +1926,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                   ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                   : 'text-slate-400 hover:text-white hover:bg-white/[0.06]'
               }`}
-              title="Raw Verified Candles Table"
+              title={isAr ? 'جدول الشموع الحقيقية المدققة' : 'Raw Verified Candles Table'}
             >
               <BarChart2 className="w-3 h-3 text-amber-400" />
-              <span>CANDLES ({cleanCandles.length})</span>
+              <span>{isAr ? `الشموع (${cleanCandles.length})` : `CANDLES (${cleanCandles.length})`}</span>
             </button>
           </div>
         </div>
@@ -1184,55 +1941,55 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           <>
             <span className="text-slate-400">{hoverData.timeStr}</span>
             <span>
-              O: <strong className="text-slate-100">{typeof hoverData.open === 'number' ? hoverData.open.toFixed(digits) : '—'}</strong>
+              {isAr ? 'افتتاح:' : 'O:'} <strong className="text-slate-100">{typeof hoverData.open === 'number' ? hoverData.open.toFixed(digits) : '—'}</strong>
             </span>
             <span>
-              H: <strong className="text-emerald-400">{typeof hoverData.high === 'number' ? hoverData.high.toFixed(digits) : '—'}</strong>
+              {isAr ? 'أعلى:' : 'H:'} <strong className="text-emerald-400">{typeof hoverData.high === 'number' ? hoverData.high.toFixed(digits) : '—'}</strong>
             </span>
             <span>
-              L: <strong className="text-rose-400">{typeof hoverData.low === 'number' ? hoverData.low.toFixed(digits) : '—'}</strong>
+              {isAr ? 'أدنى:' : 'L:'} <strong className="text-rose-400">{typeof hoverData.low === 'number' ? hoverData.low.toFixed(digits) : '—'}</strong>
             </span>
             <span>
-              C:{' '}
+              {isAr ? 'إغلاق:' : 'C:'}{' '}
               <strong className={hoverData.close >= hoverData.open ? 'text-emerald-400' : 'text-rose-400'}>
                 {typeof hoverData.close === 'number' ? hoverData.close.toFixed(digits) : '—'}
               </strong>
             </span>
             <span className="hidden xs:inline">
-              CHG:{' '}
+              {isAr ? 'التغير:' : 'CHG:'}{' '}
               <strong className={hoverData.changePercent >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
                 {hoverData.changePercent >= 0 ? '+' : ''}
                 {typeof hoverData.changePercent === 'number' ? hoverData.changePercent.toFixed(2) : '0.00'}%
               </strong>
             </span>
             <span className="hidden sm:inline">
-              VOL: <strong className="text-slate-200">{hoverData.volume}</strong>
+              {isAr ? 'الحجم:' : 'VOL:'} <strong className="text-slate-200">{hoverData.volume}</strong>
             </span>
           </>
         ) : lastCandle ? (
           <>
-            <span className="text-amber-400/80 text-[10px] font-bold">LATEST:</span>
+            <span className="text-amber-400/80 text-[10px] font-bold">{isAr ? 'الأحدث:' : 'LATEST:'}</span>
             <span>
-              O: <strong className="text-slate-300">{typeof lastCandle.open === 'number' ? lastCandle.open.toFixed(digits) : '—'}</strong>
+              {isAr ? 'افتتاح:' : 'O:'} <strong className="text-slate-300">{typeof lastCandle.open === 'number' ? lastCandle.open.toFixed(digits) : '—'}</strong>
             </span>
             <span>
-              H: <strong className="text-emerald-400">{typeof lastCandle.high === 'number' ? lastCandle.high.toFixed(digits) : '—'}</strong>
+              {isAr ? 'أعلى:' : 'H:'} <strong className="text-emerald-400">{typeof lastCandle.high === 'number' ? lastCandle.high.toFixed(digits) : '—'}</strong>
             </span>
             <span>
-              L: <strong className="text-rose-400">{typeof lastCandle.low === 'number' ? lastCandle.low.toFixed(digits) : '—'}</strong>
+              {isAr ? 'أدنى:' : 'L:'} <strong className="text-rose-400">{typeof lastCandle.low === 'number' ? lastCandle.low.toFixed(digits) : '—'}</strong>
             </span>
             <span>
-              C:{' '}
+              {isAr ? 'إغلاق:' : 'C:'}{' '}
               <strong className={lastCandle.close >= lastCandle.open ? 'text-emerald-400' : 'text-rose-400'}>
                 {typeof lastCandle.close === 'number' ? lastCandle.close.toFixed(digits) : '—'}
               </strong>
             </span>
             <span className="hidden sm:inline">
-              VOL: <strong className="text-slate-300">{lastCandle.volume}</strong>
+              {isAr ? 'الحجم:' : 'VOL:'} <strong className="text-slate-300">{lastCandle.volume}</strong>
             </span>
           </>
         ) : (
-          <span className="text-slate-500">Awaiting market candle stream...</span>
+          <span className="text-slate-500">{tDynamic('Awaiting market candle stream...')}</span>
         )}
       </div>
 
@@ -1241,34 +1998,34 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         <div className="px-3 sm:px-4 py-1.5 bg-[#060A12] border-b border-white/[0.06] flex flex-wrap items-center gap-2 sm:gap-3 text-[10px] font-mono tabular-nums text-slate-300 overflow-x-auto no-scrollbar">
           {showGann && gannData && (
             <div className="flex items-center gap-1.5 bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded text-amber-300 shrink-0">
-              <span className="font-bold">GANN:</span>
-              <span>50% Eq: <strong>{gannData.gannLevels?.find((l) => l.type === 'EQUILIBRIUM')?.price?.toFixed(digits) ?? 'N/A'}</strong></span>
+              <span className="font-bold">{isAr ? 'جان (GANN):' : 'GANN:'}</span>
+              <span>{isAr ? 'توازن 50%:' : '50% Eq:'} <strong>{gannData.gannLevels?.find((l) => l.type === 'EQUILIBRIUM')?.price?.toFixed(digits) ?? '—'}</strong></span>
               <span>·</span>
-              <span>1x1 Angle: <strong>{gannData.angles?.[0]?.currentValue?.toFixed(digits) ?? 'N/A'}</strong></span>
+              <span>{isAr ? 'زاوية 1×1:' : '1x1 Angle:'} <strong>{gannData.angles?.[0]?.currentValue?.toFixed(digits) ?? '—'}</strong></span>
               <span>·</span>
-              <span>Bars: <strong>{gannData.elapsedBars ?? 0}</strong> (C{gannData.nearestTimeCycle ?? 'N/A'})</span>
+              <span>{isAr ? 'الشموع:' : 'Bars:'} <strong>{gannData.elapsedBars ?? 0}</strong> ({isAr ? 'دورة ' : 'C'}{gannData.nearestTimeCycle ?? '—'})</span>
             </div>
           )}
 
           {showElliott && elliottData && (
             <div className="flex items-center gap-1.5 bg-sky-500/10 border border-sky-500/30 px-2 py-0.5 rounded text-sky-300 shrink-0">
-              <span className="font-bold">ELLIOTT:</span>
-              <span><strong>{elliottData.primaryCount || 'Active'}</strong></span>
+              <span className="font-bold">{isAr ? 'إليوت:' : 'ELLIOTT:'}</span>
+              <span><strong>{elliottData.primaryCount || (isAr ? 'نشط' : 'Active')}</strong></span>
               <span>·</span>
-              <span>Confidence: <strong>{elliottData.confidenceScore ?? 0}%</strong></span>
+              <span>{isAr ? 'الثقة:' : 'Confidence:'} <strong>{elliottData.confidenceScore ?? 0}%</strong></span>
               <span>·</span>
-              <span>Swings: <strong>{elliottData.waves?.length ?? 0}</strong></span>
+              <span>{isAr ? 'الموجات:' : 'Swings:'} <strong>{elliottData.waves?.length ?? 0}</strong></span>
             </div>
           )}
 
           {showDarvas && darvasData?.activeBox && (
             <div className="flex items-center gap-1.5 bg-rose-500/10 border border-rose-500/30 px-2 py-0.5 rounded text-rose-300 shrink-0">
-              <span className="font-bold">DARVAS:</span>
-              <span>Box: <strong>[{typeof darvasData.activeBox.lower === 'number' ? darvasData.activeBox.lower.toFixed(digits) : '—'} - {typeof darvasData.activeBox.upper === 'number' ? darvasData.activeBox.upper.toFixed(digits) : '—'}]</strong></span>
+              <span className="font-bold">{isAr ? 'دارفاس:' : 'DARVAS:'}</span>
+              <span>{isAr ? 'الصندوق:' : 'Box:'} <strong>[{typeof darvasData.activeBox.lower === 'number' ? darvasData.activeBox.lower.toFixed(digits) : '—'} - {typeof darvasData.activeBox.upper === 'number' ? darvasData.activeBox.upper.toFixed(digits) : '—'}]</strong></span>
               <span>·</span>
-              <span>Status: <strong className={darvasData.breakoutStatus?.includes('UP') ? 'text-emerald-400' : darvasData.breakoutStatus?.includes('DOWN') ? 'text-rose-400' : 'text-amber-400'}>{darvasData.breakoutStatus || 'INSIDE'}</strong></span>
+              <span>{isAr ? 'الحالة:' : 'Status:'} <strong className={darvasData.breakoutStatus?.includes('UP') ? 'text-emerald-400' : darvasData.breakoutStatus?.includes('DOWN') ? 'text-rose-400' : 'text-amber-400'}>{isAr ? (darvasData.breakoutStatus === 'BREAKOUT_UP' ? 'اختراق صاعد' : darvasData.breakoutStatus === 'BREAKDOWN_DOWN' ? 'كسر هابط' : darvasData.breakoutStatus === 'FAILED_BREAKOUT' ? 'اختراق كاذب' : 'داخل النطاق') : (darvasData.breakoutStatus || 'INSIDE')}</strong></span>
               <span>·</span>
-              <span>Inside: <strong>{darvasData.activeBox.candlesInside ?? 0}c</strong></span>
+              <span>{isAr ? 'بالداخل:' : 'Inside:'} <strong>{darvasData.activeBox.candlesInside ?? 0}{isAr ? ' ش' : 'c'}</strong></span>
             </div>
           )}
         </div>
@@ -1287,10 +2044,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             </span>
             <span className="text-slate-600">|</span>
             <span className="text-emerald-400 font-bold">
-              +{backtestOverlayTrades.filter((t) => t.isWin).length} WIN
+              +{backtestOverlayTrades.filter((t) => t.isWin).length} {isAr ? 'ربح' : 'WIN'}
             </span>
             <span className="text-rose-400 font-bold">
-              -{backtestOverlayTrades.filter((t) => !t.isWin).length} LOSS
+              -{backtestOverlayTrades.filter((t) => !t.isWin).length} {isAr ? 'خسارة' : 'LOSS'}
             </span>
             {onClearBacktestOverlay && (
               <button
@@ -1312,14 +2069,14 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               <Activity className="w-8 h-8 text-amber-400 animate-pulse" />
             </div>
             <h3 className="text-base font-bold text-slate-100 tracking-wide mb-1 font-mono">
-              WAITING FOR POCKET OPTION CANDLE STREAM
+              {tDynamic('WAITING FOR POCKET OPTION CANDLE STREAM')}
             </h3>
             <p className="text-xs text-slate-400 max-w-md mb-3">
-              Connecting to real authorized market stream for{' '}
-              <span className="font-mono text-amber-300 font-bold">{formattedAsset}</span> ({timeframe}s).
+              {isAr ? 'جارٍ الاتصال ببث السوق الحقيقي المعتمد للأصل ' : 'Connecting to real authorized market stream for '}
+              <span className="font-mono text-amber-300 font-bold">{formattedAsset}</span> ({timeframe}{isAr ? 'ث' : 's'}).
             </p>
             <div className="text-[11px] font-mono text-amber-300 bg-amber-500/10 border border-amber-500/30 px-3.5 py-1 rounded-lg">
-              Real Broker Data Pipeline Active — Zero Synthetic Data Permitted
+              {tDynamic('Real Broker Data Pipeline Active — Zero Synthetic Data Permitted')}
             </div>
           </div>
         )}
@@ -1330,7 +2087,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             <div className="flex items-center justify-between pb-2.5 mb-2.5 border-b border-white/[0.08]">
               <div className="flex items-center gap-1.5 text-amber-400 font-bold">
                 <Terminal className="w-3.5 h-3.5" />
-                <span>CHART PIPELINE & PERSISTENCE DIAGNOSTICS</span>
+                <span>{tDynamic('CHART PIPELINE & PERSISTENCE DIAGNOSTICS')}</span>
               </div>
               <button
                 onClick={() => setShowDiagnosticsOverlay(false)}
@@ -1342,31 +2099,31 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
             <div className="space-y-2.5">
               <div className="sabaa-well p-2.5 rounded-lg">
-                <div className="text-[10px] uppercase font-bold text-slate-400 mb-1">Chart Canvas Engine</div>
+                <div className="text-[10px] uppercase font-bold text-slate-400 mb-1">{tDynamic('Chart Canvas Engine')}</div>
                 <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-slate-300 tabular-nums">
-                  <div>Engine: <strong className="text-amber-300">Market Data Engine</strong></div>
-                  <div>Rendering: <strong className="text-emerald-400">WebGL / Canvas 60fps</strong></div>
-                  <div>Stored Candles: <strong className="text-amber-300">{cleanCandles.length}</strong></div>
-                  <div>Active Asset: <strong className="text-slate-200">{activeAsset}</strong></div>
-                  <div>Timeframe: <strong className="text-slate-200">{timeframe}s</strong></div>
-                  <div>Live Price: <strong className="text-emerald-300">{currentPrice ?? 'N/A'}</strong></div>
+                  <div>{isAr ? 'المحرك:' : 'Engine:'} <strong className="text-amber-300">{isAr ? 'محرك بيانات السوق' : 'Market Data Engine'}</strong></div>
+                  <div>{isAr ? 'التصيير:' : 'Rendering:'} <strong className="text-emerald-400">WebGL / Canvas 60fps</strong></div>
+                  <div>{isAr ? 'الشموع المخزنة:' : 'Stored Candles:'} <strong className="text-amber-300">{cleanCandles.length}</strong></div>
+                  <div>{isAr ? 'الأصل النشط:' : 'Active Asset:'} <strong className="text-slate-200">{activeAsset}</strong></div>
+                  <div>{isAr ? 'الإطار الزمني:' : 'Timeframe:'} <strong className="text-slate-200">{timeframe}{isAr ? 'ث' : 's'}</strong></div>
+                  <div>{isAr ? 'السعر الحي:' : 'Live Price:'} <strong className="text-emerald-300">{currentPrice ?? '—'}</strong></div>
                 </div>
               </div>
 
               <div className="sabaa-well p-2.5 rounded-lg">
-                <div className="text-[10px] uppercase font-bold text-slate-400 mb-1">Candle Stream Pipeline</div>
+                <div className="text-[10px] uppercase font-bold text-slate-400 mb-1">{tDynamic('Candle Stream Pipeline')}</div>
                 <div className="space-y-1 text-slate-300">
                   <div className="flex justify-between">
-                    <span>Data Integrity:</span>
-                    <span className="text-emerald-400 font-bold">NO FAKE DATA (Strict)</span>
+                    <span>{isAr ? 'نزاهة البيانات:' : 'Data Integrity:'}</span>
+                    <span className="text-emerald-400 font-bold">{isAr ? 'بدون بيانات وهمية (صارم)' : 'NO FAKE DATA (Strict)'}</span>
                   </div>
                   <div className="flex justify-between">
-                    <span>Update Mode:</span>
-                    <span className="text-amber-300 font-bold">In-Place Forming Update</span>
+                    <span>{isAr ? 'نمط التحديث:' : 'Update Mode:'}</span>
+                    <span className="text-amber-300 font-bold">{isAr ? 'تحديث مباشر للشمعة الحالية' : 'In-Place Forming Update'}</span>
                   </div>
                   <div className="flex justify-between">
-                    <span>Closed Candles:</span>
-                    <span className="text-emerald-400 font-bold">Immutable ({Math.max(0, cleanCandles.length - 1)})</span>
+                    <span>{isAr ? 'الشموع المغلقة:' : 'Closed Candles:'}</span>
+                    <span className="text-emerald-400 font-bold">{isAr ? `غير قابلة للتعديل (${Math.max(0, cleanCandles.length - 1)})` : `Immutable (${Math.max(0, cleanCandles.length - 1)})`}</span>
                   </div>
                 </div>
               </div>
@@ -1374,6 +2131,38 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           </div>
         )}
       </div>
+
+      {/* 4b. RICHARD DENNIS TURTLE TRADING PRO ON-CHART DASHBOARD PANEL */}
+      {showTurtlePro && (
+        <TurtleDashboardPanel
+          turtleData={effectiveTurtleData}
+          turtleSettings={localTurtleConfig}
+          digits={digits}
+          overlayToggles={turtleOverlayToggles}
+          onToggleOverlay={handleToggleTurtleOverlay}
+          onUpdateSettings={handleUpdateTurtleConfig}
+          onSelectTurtleStrategy={onSelectStrategy ? () => onSelectStrategy('turtle_pro') : undefined}
+          isTurtleSelected={selectedStrategy === 'turtle_pro'}
+          isRTL={isRTL}
+          onClose={() => setShowTurtlePro(false)}
+        />
+      )}
+
+      {/* 4c. PAUL TUDOR JONES PRO ON-CHART DASHBOARD PANEL */}
+      {showPtjPro && (
+        <PtjDashboardPanel
+          ptjData={effectivePtjData}
+          ptjSettings={localPtjConfig}
+          digits={digits}
+          overlayToggles={ptjOverlayToggles}
+          onToggleOverlay={handleTogglePtjOverlay}
+          onUpdateSettings={handleUpdatePtjConfig}
+          onSelectPtjStrategy={onSelectStrategy ? () => onSelectStrategy('ptj_pro') : undefined}
+          isPtjSelected={selectedStrategy === 'ptj_pro'}
+          isRTL={isRTL}
+          onClose={() => setShowPtjPro(false)}
+        />
+      )}
 
       {/* 5. RSI SUB-PANE (WHEN ENABLED) */}
       {showRsiPane && indicatorData.rsi.length > 0 && (
@@ -1384,10 +2173,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             return (
               <>
                 <div className="flex items-center justify-between text-amber-300 font-bold">
-                  <span>RSI (14): {typeof latestRsi === 'number' ? latestRsi.toFixed(1) : 'N/A'}</span>
+                  <span>{isAr ? 'مؤشر القوة النسبية RSI (14):' : 'RSI (14):'} {typeof latestRsi === 'number' ? latestRsi.toFixed(1) : '—'}</span>
                   <div className="flex items-center gap-2 text-[9px] text-slate-500">
-                    <span>OB: 70</span>
-                    <span>OS: 30</span>
+                    <span>{isAr ? 'تشبع شرائي: 70' : 'OB: 70'}</span>
+                    <span>{isAr ? 'تشبع بيعي: 30' : 'OS: 30'}</span>
                   </div>
                 </div>
                 <div className="w-full sabaa-well h-10 rounded-lg relative overflow-hidden flex items-center px-2">
@@ -1416,7 +2205,11 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.08] bg-[#060A12]">
               <div className="flex items-center gap-2 text-amber-300 font-bold">
                 <BarChart2 className="w-4 h-4" />
-                <span>RAW VERIFIED CANDLES ({cleanCandles.length} Loaded)</span>
+                <span>
+                  {isAr
+                    ? `الشموع الحقيقية المدققة (${cleanCandles.length} محملة)`
+                    : `RAW VERIFIED CANDLES (${cleanCandles.length} Loaded)`}
+                </span>
               </div>
               <button
                 onClick={() => setShowCandleTable(false)}
@@ -1426,16 +2219,16 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               </button>
             </div>
             <div className="flex-1 overflow-auto p-3">
-              <table className="w-full text-left text-[11px]">
+              <table className={`w-full ${isAr ? 'text-right' : 'text-left'} text-[11px]`}>
                 <thead>
                   <tr className="text-slate-500 border-b border-slate-800 pb-1">
-                    <th className="py-1">TIME</th>
-                    <th className="py-1">OPEN</th>
-                    <th className="py-1">HIGH</th>
-                    <th className="py-1">LOW</th>
-                    <th className="py-1">CLOSE</th>
-                    <th className="py-1">VOL</th>
-                    <th className="py-1">TYPE</th>
+                    <th className="py-1">{isAr ? 'الوقت' : 'TIME'}</th>
+                    <th className="py-1">{isAr ? 'الافتتاح' : 'OPEN'}</th>
+                    <th className="py-1">{isAr ? 'الأعلى' : 'HIGH'}</th>
+                    <th className="py-1">{isAr ? 'الأدنى' : 'LOW'}</th>
+                    <th className="py-1">{isAr ? 'الإغلاق' : 'CLOSE'}</th>
+                    <th className="py-1">{isAr ? 'الحجم' : 'VOL'}</th>
+                    <th className="py-1">{isAr ? 'الحالة' : 'TYPE'}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-900">
@@ -1453,7 +2246,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                       <td className="py-1 text-slate-400">{c.volume}</td>
                       <td className="py-1">
                         <span className={`px-1 rounded text-[9px] ${idx === 0 ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-500'}`}>
-                          {idx === 0 ? 'FORMING' : 'CLOSED'}
+                          {idx === 0 ? (isAr ? 'قيد التكوين' : 'FORMING') : (isAr ? 'مغلقة' : 'CLOSED')}
                         </span>
                       </td>
                     </tr>

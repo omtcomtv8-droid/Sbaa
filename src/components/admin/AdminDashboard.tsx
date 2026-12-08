@@ -31,7 +31,8 @@ import {
   Cloud,
 } from 'lucide-react';
 import { onAuthStateChanged } from 'firebase/auth';
-import { auth, getCurrentIdToken, signInWithGoogle } from '../../lib/firebase';
+import { auth, getCurrentIdToken, signInWithGoogle, switchGoogleAccount } from '../../lib/firebase';
+import { safeFetchJson } from '../../lib/safeFetchJson';
 import { useLanguage } from '../../i18n/LanguageContext';
 import { telegramService, TelegramStatus } from '../../services/TelegramService';
 
@@ -94,30 +95,84 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
   const [newDeviceLimit, setNewDeviceLimit] = useState<number>(1);
   const [cloudUserEmail, setCloudUserEmail] = useState<string | null>(() => auth.currentUser?.email || null);
   const [cloudConnected, setCloudConnected] = useState<boolean>(false);
+  const [cloudPermissionDenied, setCloudPermissionDenied] = useState<boolean>(false);
   const [isSyncingCloud, setIsSyncingCloud] = useState<boolean>(false);
+  const [inspectQuery, setInspectQuery] = useState<string>('');
+  const [isInspecting, setIsInspecting] = useState<boolean>(false);
+  const [inspectResult, setInspectResult] = useState<any | null>(null);
+  const [inspectError, setInspectError] = useState<string | null>(null);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (fbUser) => {
-      setCloudUserEmail(fbUser?.email || null);
-      if (!fbUser) setCloudConnected(false);
+      const nextEmail = fbUser?.email || null;
+      setCloudUserEmail((prev) => {
+        if (prev !== nextEmail) {
+          setCloudPermissionDenied(false);
+        }
+        return nextEmail;
+      });
+      if (!fbUser) {
+        setCloudConnected(false);
+        setCloudPermissionDenied(false);
+      }
     });
     return () => unsub();
   }, []);
 
-  const fetchWithAuth = useCallback(
-    async (endpoint: string, options: RequestInit = {}) => {
-      const fbToken = await getCurrentIdToken(false);
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'x-admin-token': adminToken,
-        ...(fbToken ? { 'x-firebase-id-token': fbToken } : {}),
-        ...((options.headers as Record<string, string>) || {}),
+  const safeFetchAdmin = useCallback(
+    async <T = any>(endpoint: string, options: RequestInit = {}) => {
+      const method = (options.method || 'GET').toUpperCase();
+      const sendRequest = async (forceRefresh: boolean) => {
+        const explicitHeaderFb =
+          (options.headers as Record<string, string> | undefined)?.['x-firebase-id-token'] || null;
+        const fbToken = forceRefresh ? await getCurrentIdToken(true) : explicitHeaderFb || (await getCurrentIdToken(false));
+        const headers: Record<string, string> = {
+          'x-admin-token': adminToken,
+          ...(fbToken ? { 'x-firebase-id-token': fbToken } : {}),
+          ...((options.headers as Record<string, string>) || {}),
+        };
+        if (fbToken && forceRefresh) {
+          headers['x-firebase-id-token'] = fbToken;
+        }
+
+        let body = options.body;
+        if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
+          headers['Content-Type'] = headers['Content-Type'] || 'application/json';
+          if (!body) {
+            body = JSON.stringify({
+              ...(fbToken ? { firebaseIdToken: fbToken } : {}),
+              adminToken,
+            });
+          } else if (typeof body === 'string' && body.trim().startsWith('{')) {
+            try {
+              const parsed = JSON.parse(body);
+              if (fbToken && !parsed.firebaseIdToken) parsed.firebaseIdToken = fbToken;
+              if (!parsed.adminToken) parsed.adminToken = adminToken;
+              body = JSON.stringify(parsed);
+            } catch {
+              // keep original string body
+            }
+          }
+        }
+
+        return safeFetchJson<T>(endpoint, {
+          ...options,
+          method,
+          headers,
+          body,
+          retryOnRateLimit: true,
+          maxRetries: 2,
+        });
       };
-      const res = await fetch(endpoint, { ...options, headers });
-      if (res.status === 401) {
+
+      let result = await sendRequest(false);
+      if ((result.status === 401 || result.status === 403) && auth.currentUser) {
+        result = await sendRequest(true);
+      }
+      if (result.status === 401 && (result.data as any)?.errorCode !== 'AUTH_ERROR') {
         onLogout();
       }
-      return res;
+      return result;
     },
     [adminToken, onLogout]
   );
@@ -126,41 +181,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
     setIsLoading(true);
     try {
       const [statsRes, codesRes, usersRes, devRes, logsRes, sysRes, tgStatus] = await Promise.all([
-        fetchWithAuth('/api/admin/dashboard-stats'),
-        fetchWithAuth(`/api/admin/codes?search=${encodeURIComponent(codeSearch)}&status=${codeFilter}`),
-        fetchWithAuth(`/api/admin/users?search=${encodeURIComponent(userSearch)}`),
-        fetchWithAuth('/api/admin/devices'),
-        fetchWithAuth('/api/admin/logs?limit=100'),
-        fetchWithAuth('/api/admin/system-status'),
+        safeFetchAdmin<any>('/api/admin/dashboard-stats'),
+        safeFetchAdmin<any>(`/api/admin/codes?search=${encodeURIComponent(codeSearch)}&status=${codeFilter}`),
+        safeFetchAdmin<any>(`/api/admin/users?search=${encodeURIComponent(userSearch)}`),
+        safeFetchAdmin<any>('/api/admin/devices'),
+        safeFetchAdmin<any>('/api/admin/logs?limit=100'),
+        safeFetchAdmin<any>('/api/admin/system-status'),
         telegramService.getStatus(),
       ]);
 
-      if (statsRes.ok) {
-        const statsData = await statsRes.json();
-        if (statsData.success) setStats(statsData.stats);
+      if (statsRes.ok && statsRes.data?.success) {
+        setStats(statsRes.data.stats);
       }
-      if (codesRes.ok) {
-        const codesData = await codesRes.json();
-        if (codesData.success) {
-          setCodes(codesData.codes || []);
-          setCloudConnected(Boolean(codesData.cloudConnected));
-        }
+      if (codesRes.ok && codesRes.data?.success) {
+        setCodes(codesRes.data.codes || []);
+        setCloudConnected(Boolean(codesRes.data.cloudConnected));
+        setCloudPermissionDenied(Boolean(codesRes.data.cloudPermissionDenied));
       }
-      if (usersRes.ok) {
-        const usersData = await usersRes.json();
-        if (usersData.success) setUsers(usersData.users || []);
+      if (usersRes.ok && usersRes.data?.success) {
+        setUsers(usersRes.data.users || []);
       }
-      if (devRes.ok) {
-        const devData = await devRes.json();
-        if (devData.success) setDevices(devData.devices || []);
+      if (devRes.ok && devRes.data?.success) {
+        setDevices(devRes.data.devices || []);
       }
-      if (logsRes.ok) {
-        const logsData = await logsRes.json();
-        if (logsData.success) setLogs(logsData.logs || []);
+      if (logsRes.ok && logsRes.data?.success) {
+        setLogs(logsRes.data.logs || []);
       }
-      if (sysRes.ok) {
-        const sysData = await sysRes.json();
-        if (sysData.success) setSystemStatus(sysData);
+      if (sysRes.ok && sysRes.data?.success) {
+        setSystemStatus(sysRes.data);
       }
       if (tgStatus) {
         setTelegramStatus(tgStatus);
@@ -173,7 +221,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
     } finally {
       setIsLoading(false);
     }
-  }, [fetchWithAuth, codeSearch, codeFilter, userSearch]);
+  }, [safeFetchAdmin, codeSearch, codeFilter, userSearch]);
 
   const handleSyncCloud = useCallback(
     async (silent = false) => {
@@ -194,13 +242,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
           fbToken = await getCurrentIdToken(true);
         }
         if (!fbToken) {
+          setCloudConnected(false);
           setIsSyncingCloud(false);
           return;
         }
-        const res = await fetchWithAuth('/api/admin/codes/sync-cloud', { method: 'POST' });
-        const data = await res.json();
-        if (res.ok && data.success) {
+        const res = await safeFetchAdmin<any>('/api/admin/codes/sync-cloud', {
+          method: 'POST',
+          headers: { 'x-firebase-id-token': fbToken },
+          body: JSON.stringify({ firebaseIdToken: fbToken, adminToken }),
+        });
+        const data = res.data;
+        if (res.ok && data?.success) {
           setCloudConnected(true);
+          setCloudPermissionDenied(false);
           if (!silent) {
             setDashboardNotice({
               type: 'success',
@@ -210,19 +264,45 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
             });
           }
           await loadData();
-        } else if (!silent) {
+        } else {
+          const permDenied = Boolean(data?.cloudPermissionDenied || data?.permissionDenied || res.status === 403);
           setCloudConnected(false);
-          setDashboardNotice({
-            type: 'error',
-            text: data.error || (isRTL ? 'تعذرت المزامنة السحابية بهذا الحساب.' : 'Cloud sync unauthorized for current Google account.'),
-          });
+          setCloudPermissionDenied(permDenied);
+          if (!silent) {
+            setDashboardNotice({
+              type: 'error',
+              text:
+                data?.error ||
+                res.errorMessage ||
+                (isRTL ? 'تعذرت المزامنة السحابية بهذا الحساب.' : 'Cloud sync unauthorized for current Google account.'),
+            });
+          }
         }
       } finally {
         setIsSyncingCloud(false);
       }
     },
-    [fetchWithAuth, isRTL, loadData]
+    [safeFetchAdmin, isRTL, loadData]
   );
+
+  const handleSwitchGoogleAccount = async () => {
+    setIsSyncingCloud(true);
+    try {
+      const res = await switchGoogleAccount();
+      if (res.error || !res.user) {
+        setDashboardNotice({
+          type: 'error',
+          text: res.error || (isRTL ? 'لم يتم تبديل حساب Google.' : 'Google account switch was not completed.'),
+        });
+        return;
+      }
+      setCloudUserEmail(res.user.email || null);
+      setCloudPermissionDenied(false);
+      await handleSyncCloud(false);
+    } finally {
+      setIsSyncingCloud(false);
+    }
+  };
 
   useEffect(() => {
     loadData();
@@ -265,8 +345,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
     }
 
     try {
-      const res = await fetchWithAuth('/api/admin/codes/generate', {
+      let fbToken = await getCurrentIdToken(false);
+      if (!fbToken) {
+        const signRes = await signInWithGoogle();
+        if (signRes.error || !signRes.user) {
+          setIsGenerating(false);
+          setGenErrorMessage(
+            signRes.error ||
+              (isRTL
+                ? 'يلزم ربط حساب المالك عبر Google لحفظ الأكواد في قاعدة البيانات المشتركة.'
+                : 'Owner Google Sign-In is required before generating keys.')
+          );
+          return;
+        }
+        setCloudUserEmail(signRes.user.email || null);
+        fbToken = await getCurrentIdToken(true);
+      }
+
+      const res = await safeFetchAdmin<any>('/api/admin/codes/generate', {
         method: 'POST',
+        headers: fbToken ? { 'x-firebase-id-token': fbToken } : undefined,
         body: JSON.stringify({
           count: Number(genCount) || 1,
           durationHours,
@@ -277,26 +375,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
         }),
       });
 
-      const rawText = await res.text().catch(() => '');
-      let data: any = {};
-      try {
-        data = rawText ? JSON.parse(rawText) : {};
-      } catch {
-        data = { success: false, error: rawText || 'تعذر قراءة استجابة الخادم' };
-      }
+      const data = res.data;
       setIsGenerating(false);
 
-      if (res.ok && data.success) {
-        const generatedCount = data.codes?.length ?? Number(genCount) ?? 1;
-        setCloudConnected(Boolean(data.cloudSynced));
+      if (res.ok && data?.success && data?.cloudSynced === true && Array.isArray(data?.codes)) {
+        const generatedCount = data.codes.length;
+        setCloudConnected(true);
+        setCloudPermissionDenied(false);
         setGenSuccessMessage(
-          data.cloudSynced
-            ? isRTL
-              ? `تم توليد ${generatedCount} كود تفعيل ومزامنتها سحابياً بنجاح!`
-              : `Successfully generated & cloud-synced ${generatedCount} activation code(s)!`
-            : isRTL
-            ? `تم توليد ${generatedCount} كود محلياً (اضغط ربط المزامنة السحابية لتعمل على كل الأجهزة).`
-            : `Generated ${generatedCount} code(s) locally (connect Google Cloud Sync for shared links).`
+          isRTL
+            ? `تم توليد ${generatedCount} كود تفعيل وحفظها وتأكيدها في قاعدة البيانات المشتركة بنجاح!`
+            : `Successfully generated & verified ${generatedCount} activation code(s) in shared database!`
         );
         loadData();
         setTimeout(() => {
@@ -304,7 +393,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
           setGenSuccessMessage(null);
         }, 2000);
       } else {
-        setGenErrorMessage(data.error || (isRTL ? 'فشل توليد الأكواد' : 'Failed to generate codes'));
+        setCloudConnected(false);
+        setCloudPermissionDenied(Boolean(data?.cloudPermissionDenied || res.status === 403));
+        setGenErrorMessage(
+          data?.error ||
+            res.errorMessage ||
+            (isRTL ? 'فشل حفظ الأكواد في قاعدة البيانات السحابية' : 'Failed to persist codes')
+        );
       }
     } catch {
       setIsGenerating(false);
@@ -312,18 +407,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
     }
   };
 
+  const handleInspectCode = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const q = inspectQuery.trim();
+    if (!q) return;
+    setIsInspecting(true);
+    setInspectError(null);
+    setInspectResult(null);
+    try {
+      const res = await safeFetchAdmin<any>(`/api/admin/codes/inspect?code=${encodeURIComponent(q)}`);
+      if (res.ok && res.data?.success) {
+        setInspectResult(res.data);
+      } else {
+        setInspectError(res.data?.error || res.errorMessage || (isRTL ? 'تعذر فحص الكود.' : 'Failed to inspect code.'));
+      }
+    } catch (err: any) {
+      setInspectError(err?.message || (isRTL ? 'خطأ أثناء فحص قاعدة البيانات.' : 'Inspection error.'));
+    } finally {
+      setIsInspecting(false);
+    }
+  };
+
   const handleRevokeCode = async (codeId: string) => {
     setPendingRevokeCodeId(null);
     try {
-      const res = await fetchWithAuth(`/api/admin/codes/${codeId}/revoke`, {
+      const res = await safeFetchAdmin<any>(`/api/admin/codes/${codeId}/revoke`, {
         method: 'POST',
         body: JSON.stringify({ reason: 'Revoked from admin dashboard' }),
       });
-      if (res.ok) {
+      if (res.ok && res.data?.success) {
         setDashboardNotice({ type: 'success', text: isRTL ? 'تم إلغاء الكود بنجاح' : 'Activation code revoked' });
         loadData();
       } else {
-        setDashboardNotice({ type: 'error', text: isRTL ? 'تعذر إلغاء الكود' : 'Failed to revoke code' });
+        setDashboardNotice({ type: 'error', text: res.data?.error || res.errorMessage || (isRTL ? 'تعذر إلغاء الكود' : 'Failed to revoke code') });
       }
     } catch {
       setDashboardNotice({ type: 'error', text: isRTL ? 'خطأ في الاتصال بالخادم' : 'Network error revoking code' });
@@ -333,13 +449,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
   const handleToggleCode = async (codeId: string, currentStatus: string) => {
     const nextEnabled = currentStatus !== 'ACTIVE' && currentStatus !== 'UNUSED';
     try {
-      const res = await fetchWithAuth(`/api/admin/codes/${codeId}/toggle`, {
+      const res = await safeFetchAdmin<any>(`/api/admin/codes/${codeId}/toggle`, {
         method: 'POST',
         body: JSON.stringify({ enabled: nextEnabled }),
       });
-      if (res.ok) {
+      if (res.ok && res.data?.success) {
         setDashboardNotice({ type: 'success', text: nextEnabled ? (isRTL ? 'تم تفعيل الكود بنجاح' : 'Code enabled') : (isRTL ? 'تم تعطيل الكود بنجاح' : 'Code disabled') });
         loadData();
+      } else {
+        setDashboardNotice({ type: 'error', text: res.data?.error || res.errorMessage || (isRTL ? 'تعذر تحديث الكود' : 'Failed to update code') });
       }
     } catch {
       // ignore
@@ -348,13 +466,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
 
   const handleUnbindCode = async (codeId: string) => {
     try {
-      const res = await fetchWithAuth(`/api/admin/codes/${codeId}/unbind`, { method: 'POST' });
-      const data = await res.json();
-      if (res.ok && data.success) {
+      const res = await safeFetchAdmin<any>(`/api/admin/codes/${codeId}/unbind`, {
+        method: 'POST',
+        body: JSON.stringify({ adminToken }),
+      });
+      const data = res.data;
+      if (res.ok && data?.success) {
         setDashboardNotice({ type: 'success', text: isRTL ? 'تم فك ربط الكود عن المستخدم وإتاحته مجدداً' : 'Code unbound successfully' });
         loadData();
       } else {
-        setDashboardNotice({ type: 'error', text: data.error || (isRTL ? 'تعذر فك ربط الكود' : 'Failed to unbind code') });
+        setDashboardNotice({ type: 'error', text: data?.error || res.errorMessage || (isRTL ? 'تعذر فك ربط الكود' : 'Failed to unbind code') });
       }
     } catch {
       setDashboardNotice({ type: 'error', text: isRTL ? 'خطأ في الاتصال بالخادم' : 'Network error unbinding code' });
@@ -364,13 +485,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
   const handleDeleteCode = async (codeId: string) => {
     setPendingDeleteCodeId(null);
     try {
-      const res = await fetchWithAuth(`/api/admin/codes/${codeId}`, { method: 'DELETE' });
-      const data = await res.json();
-      if (res.ok && data.success) {
+      const res = await safeFetchAdmin<any>(`/api/admin/codes/${codeId}`, { method: 'DELETE' });
+      const data = res.data;
+      if (res.ok && data?.success) {
         setDashboardNotice({ type: 'success', text: isRTL ? 'تم حذف الكود نهائياً' : 'Code deleted permanently' });
         loadData();
       } else {
-        setDashboardNotice({ type: 'error', text: data.error || (isRTL ? 'تعذر حذف الكود' : 'Failed to delete code') });
+        setDashboardNotice({ type: 'error', text: data?.error || res.errorMessage || (isRTL ? 'تعذر حذف الكود' : 'Failed to delete code') });
       }
     } catch {
       setDashboardNotice({ type: 'error', text: isRTL ? 'خطأ في الاتصال بالخادم' : 'Network error deleting code' });
@@ -397,13 +518,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
     e.preventDefault();
     if (!extendModalCode) return;
     try {
-      const res = await fetchWithAuth(`/api/admin/codes/${extendModalCode.id}/extend`, {
+      const res = await safeFetchAdmin<any>(`/api/admin/codes/${extendModalCode.id}/extend`, {
         method: 'POST',
         body: JSON.stringify({ additionalHours: Number(extendHours) }),
       });
-      if (res.ok) {
+      if (res.ok && res.data?.success) {
         setExtendModalCode(null);
         loadData();
+      } else {
+        setDashboardNotice({ type: 'error', text: res.data?.error || res.errorMessage || (isRTL ? 'تعذر تمديد الكود' : 'Failed to extend code') });
       }
     } catch {
       // ignore
@@ -414,13 +537,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
     e.preventDefault();
     if (!deviceLimitModalCode) return;
     try {
-      const res = await fetchWithAuth(`/api/admin/codes/${deviceLimitModalCode.id}/device-limit`, {
+      const res = await safeFetchAdmin<any>(`/api/admin/codes/${deviceLimitModalCode.id}/device-limit`, {
         method: 'POST',
         body: JSON.stringify({ maxDevices: Number(newDeviceLimit) }),
       });
-      if (res.ok) {
+      if (res.ok && res.data?.success) {
         setDeviceLimitModalCode(null);
         loadData();
+      } else {
+        setDashboardNotice({ type: 'error', text: res.data?.error || res.errorMessage || (isRTL ? 'تعذر تعديل حد الأجهزة' : 'Failed to update device limit') });
       }
     } catch {
       // ignore
@@ -430,15 +555,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
   const handleRevokeDevice = async (deviceId: string) => {
     setPendingRevokeDeviceId(null);
     try {
-      const res = await fetchWithAuth(`/api/admin/devices/${deviceId}/revoke`, {
+      const res = await safeFetchAdmin<any>(`/api/admin/devices/${deviceId}/revoke`, {
         method: 'POST',
         body: JSON.stringify({ reason: 'Revoked by admin' }),
       });
-      if (res.ok) {
+      if (res.ok && res.data?.success) {
         setDashboardNotice({ type: 'success', text: isRTL ? 'تم إلغاء الجهاز بنجاح' : 'Device revoked' });
         loadData();
       } else {
-        setDashboardNotice({ type: 'error', text: isRTL ? 'تعذر إلغاء الجهاز' : 'Failed to revoke device' });
+        setDashboardNotice({ type: 'error', text: res.data?.error || res.errorMessage || (isRTL ? 'تعذر إلغاء الجهاز' : 'Failed to revoke device') });
       }
     } catch {
       setDashboardNotice({ type: 'error', text: isRTL ? 'خطأ في الاتصال بالخادم' : 'Network error revoking device' });
@@ -448,11 +573,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
   const handleToggleUser = async (userId: string, currentStatus: string) => {
     const nextActive = currentStatus !== 'ACTIVE';
     try {
-      const res = await fetchWithAuth(`/api/admin/users/${userId}/toggle`, {
+      const res = await safeFetchAdmin<any>(`/api/admin/users/${userId}/toggle`, {
         method: 'POST',
         body: JSON.stringify({ active: nextActive }),
       });
-      if (res.ok) loadData();
+      if (res.ok && res.data?.success) loadData();
     } catch {
       // ignore
     }
@@ -620,38 +745,64 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
             className={`mb-4 p-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
               cloudConnected
                 ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                : cloudPermissionDenied
+                ? 'bg-rose-500/10 border-rose-500/35 text-rose-200'
                 : 'bg-amber-500/10 border-amber-500/35 text-amber-200'
             }`}
           >
-            <div className="flex items-center gap-2">
-              <Cloud className={`w-4 h-4 shrink-0 ${cloudConnected ? 'text-emerald-400' : 'text-amber-400'}`} />
+            <div className="flex items-center gap-2 min-w-0">
+              <Cloud
+                className={`w-4 h-4 shrink-0 ${
+                  cloudConnected
+                    ? 'text-emerald-400'
+                    : cloudPermissionDenied
+                    ? 'text-rose-400'
+                    : 'text-amber-400'
+                }`}
+              />
               <span>
                 {cloudConnected
                   ? isRTL
                     ? `المزامنة السحابية متصلة (${cloudUserEmail || 'Google'}) — كافة الأكواد والمستخدمين متزامنون مع رابط المشاركة.`
                     : `Cloud Sync Active (${cloudUserEmail || 'Google'}) — codes and sessions are synced across shared links.`
+                  : cloudPermissionDenied
+                  ? isRTL
+                    ? `الحساب الحالي (${cloudUserEmail || 'Google'}) غير مخوّل للمزامنة الإدارية. بدّل إلى حساب المالك المعتمد.`
+                    : `Signed-in account (${cloudUserEmail || 'Google'}) lacks admin permissions. Switch to an authorized owner account.`
                   : isRTL
                   ? 'المزامنة السحابية غير متصلة حالياً. اضغط لربط حساب Google المعتمد حتى تعمل الأكواد المولدة على رابط المشاركة وكل الأجهزة.'
                   : 'Cloud sync not connected yet. Connect owner Google account so generated codes work on shared links.'}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => void handleSyncCloud(false)}
-              disabled={isSyncingCloud}
-              className="px-3 py-1.5 rounded-lg bg-black/40 hover:bg-black/60 border border-current/25 font-bold text-[11px] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isSyncingCloud ? 'animate-spin' : ''}`} />
-              <span>
-                {cloudUserEmail
-                  ? isRTL
-                    ? 'مزامنة سحابية الآن'
-                    : 'Sync Cloud Now'
-                  : isRTL
-                  ? 'ربط المزامنة السحابية (Google)'
-                  : 'Connect Cloud Sync'}
-              </span>
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              {cloudUserEmail && (
+                <button
+                  type="button"
+                  onClick={handleSwitchGoogleAccount}
+                  disabled={isSyncingCloud}
+                  className="px-3 py-1.5 rounded-lg bg-black/40 hover:bg-black/60 border border-current/25 font-bold text-[11px] flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  <span>{isRTL ? 'تبديل حساب Google' : 'Switch Google'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleSyncCloud(false)}
+                disabled={isSyncingCloud}
+                className="px-3 py-1.5 rounded-lg bg-black/40 hover:bg-black/60 border border-current/25 font-bold text-[11px] flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingCloud ? 'animate-spin' : ''}`} />
+                <span>
+                  {cloudUserEmail
+                    ? isRTL
+                      ? 'مزامنة سحابية الآن'
+                      : 'Sync Cloud Now'
+                    : isRTL
+                    ? 'ربط المزامنة السحابية (Google)'
+                    : 'Connect Cloud Sync'}
+                </span>
+              </button>
+            </div>
           </div>
 
           {dashboardNotice && (
@@ -822,6 +973,114 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ adminToken, onLo
           {/* ================= TAB 2: ACTIVATION CODES ================= */}
           {activeTab === 'codes' && (
             <div className="space-y-4">
+              {/* Live Database Code Inspector */}
+              <div className="p-4 rounded-2xl bg-slate-900/90 border border-amber-500/30 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-black text-amber-300 flex items-center gap-1.5">
+                      <Search className="w-3.5 h-3.5" />
+                      <span>{isRTL ? 'فحص كود التفعيل مباشرة في قاعدة البيانات' : 'Live Database Code Inspector'}</span>
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      {isRTL
+                        ? 'أدخل الكود بأي صيغة للتأكد من وجوده وحالته ومزامنته السحابية قبل تسليمه للمستخدم.'
+                        : 'Verify existence, real-time status, cloud persistence, and masked user binding.'}
+                    </p>
+                  </div>
+                </div>
+
+                <form onSubmit={handleInspectCode} className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={inspectQuery}
+                    onChange={(e) => setInspectQuery(e.target.value)}
+                    placeholder="SABAA-XXXX-XXXX-XXXX"
+                    dir="ltr"
+                    className="flex-1 py-2 px-3 bg-slate-950 border border-slate-700 rounded-xl text-xs font-mono text-amber-200 focus:outline-none focus:border-amber-500"
+                  />
+                  <button
+                    type="submit"
+                    disabled={isInspecting || !inspectQuery.trim()}
+                    className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isInspecting ? 'animate-spin' : ''}`} />
+                    <span>{isRTL ? 'فحص في قاعدة البيانات' : 'Inspect DB'}</span>
+                  </button>
+                </form>
+
+                {inspectError && (
+                  <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-300 text-xs">
+                    {inspectError}
+                  </div>
+                )}
+
+                {inspectResult && (
+                  <div className="p-3 rounded-xl bg-slate-950 border border-slate-700/80 text-xs space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-amber-300">
+                        {inspectResult.normalizedCode || inspectResult.query}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            inspectResult.status === 'EXISTS_UNUSED'
+                              ? 'bg-blue-500/20 text-blue-300'
+                              : inspectResult.status === 'EXISTS_ACTIVE'
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-rose-500/20 text-rose-300'
+                          }`}
+                        >
+                          {inspectResult.statusLabelAr}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            inspectResult.persistedInCloud
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-amber-500/20 text-amber-300'
+                          }`}
+                        >
+                          {inspectResult.persistedInCloud
+                            ? (isRTL ? 'محفوظ في السحابة ✓' : 'Cloud Verified ✓')
+                            : (isRTL ? 'غير مؤكد سحابياً ⚠' : 'Not Cloud Verified ⚠')}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] font-mono text-slate-300 pt-1 border-t border-slate-800">
+                      <div>
+                        <span className="text-slate-500">{isRTL ? 'المدة:' : 'Duration:'}</span>{' '}
+                        <span>{inspectResult.durationLabel || '-'}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">{isRTL ? 'الإنشاء:' : 'Created:'}</span>{' '}
+                        <span>{inspectResult.createdAt ? new Date(inspectResult.createdAt).toLocaleString() : '-'}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">{isRTL ? 'التفعيل:' : 'Activated:'}</span>{' '}
+                        <span>{inspectResult.activatedAt ? new Date(inspectResult.activatedAt).toLocaleString() : '-'}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">{isRTL ? 'الانتهاء:' : 'Expires:'}</span>{' '}
+                        <span>{inspectResult.expiresAt ? new Date(inspectResult.expiresAt).toLocaleString() : '-'}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">{isRTL ? 'الحساب:' : 'Bound:'}</span>{' '}
+                        <span>{inspectResult.boundUserEmailMasked || inspectResult.boundUserIdMasked || (isRTL ? 'غير مرتبط' : 'Unbound')}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">{isRTL ? 'القاعدة:' : 'DB:'}</span>{' '}
+                        <span>{inspectResult.projectId || '-'}</span>
+                      </div>
+                    </div>
+
+                    {(inspectResult.warning || inspectResult.cloudError) && (
+                      <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[11px]">
+                        {inspectResult.warning || inspectResult.cloudError}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
               {/* Filter and search bar */}
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-slate-900/80 p-3.5 rounded-2xl border border-slate-800">
                 <div className="flex items-center gap-2 flex-1">

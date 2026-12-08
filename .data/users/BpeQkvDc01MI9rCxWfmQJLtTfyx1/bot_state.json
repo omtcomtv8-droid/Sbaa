@@ -1,0 +1,31 @@
+{
+  "config": {
+    "strategyId": "sbaa",
+    "baseAmount": 5,
+    "maxAmount": 1000,
+    "stopLoss": 20,
+    "takeProfit": 40,
+    "asset": "EURUSD_otc",
+    "timeframe": 60,
+    "isDemo": false,
+    "enableMartingale": false,
+    "martingaleMultiplier": 2,
+    "maxMartingaleDepth": 2,
+    "tradesBeforeRest": 10,
+    "restMinMinutes": 15,
+    "restMaxMinutes": 45,
+    "maxConcurrentTrades": 1,
+    "cooldownBetweenTradesSec": 30,
+    "displayTimezone": "UTC+3"
+  },
+  "isRunning": false,
+  "isEmergencyStopped": false,
+  "dailyPnL": 0,
+  "totalTrades": 0,
+  "winningTrades": 0,
+  "losingTrades": 0,
+  "circuitBreakerTripped": false,
+  "circuitBreakerReason": "",
+  "statsDate": "2026-11-30",
+  "savedAt": "2026-11-30T09:42:31.498Z"
+}

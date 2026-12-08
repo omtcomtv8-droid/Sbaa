@@ -1,0 +1,11 @@
+{
+  "activePair": "NZDUSD",
+  "monitoredPairs": [
+    "EURUSD",
+    "GBPUSD"
+  ],
+  "timeframe": 300,
+  "autoRefreshSec": 3,
+  "externalL2Enabled": true,
+  "customWsUrl": ""
+}

@@ -39,6 +39,8 @@ class BacktestResult:
     max_drawdown_usd: float
     avg_win: float
     avg_loss: float
+    draw_trades: int = 0
+    max_consecutive_losses: int = 0
     trades: List[BacktestTrade] = field(default_factory=list)
     disclaimer: str = "تنبيه هام: الأداء والنتائج التاريخية لا تشكل ضماناً للأرباح المستقبلية وتخضع لتقلبات السوق وظروف التنفيذ."
 
@@ -81,6 +83,8 @@ class StrategyBacktester:
                 max_drawdown_usd=0.0,
                 avg_win=0.0,
                 avg_loss=0.0,
+                draw_trades=0,
+                max_consecutive_losses=0,
                 trades=[]
             )
 
@@ -92,6 +96,10 @@ class StrategyBacktester:
         trades: List[BacktestTrade] = []
         gross_profit = 0.0
         gross_loss = 0.0
+        draw_trades = 0
+        losing_trades = 0
+        curr_consecutive_losses = 0
+        max_consecutive_losses = 0
 
         i = min_req
         while i < len(candles) - self.expiry_candles:
@@ -107,19 +115,30 @@ class StrategyBacktester:
                 exit_price = exit_candle.close
                 stake = self.stake_per_trade
 
+                is_draw = abs(exit_price - entry_price) < 1e-12
                 is_win = False
-                if decision.decision == DecisionType.BUY:
-                    is_win = exit_price > entry_price
-                elif decision.decision == DecisionType.SELL:
-                    is_win = exit_price < entry_price
+                if not is_draw:
+                    if decision.decision == DecisionType.BUY:
+                        is_win = exit_price > entry_price
+                    elif decision.decision == DecisionType.SELL:
+                        is_win = exit_price < entry_price
 
-                pnl = (stake * self.payout_ratio) if is_win else -stake
-                balance += pnl
-
-                if is_win:
+                if is_draw:
+                    pnl = 0.0
+                    draw_trades += 1
+                elif is_win:
+                    pnl = stake * self.payout_ratio
                     gross_profit += pnl
+                    curr_consecutive_losses = 0
                 else:
+                    pnl = -stake
                     gross_loss += abs(pnl)
+                    losing_trades += 1
+                    curr_consecutive_losses += 1
+                    if curr_consecutive_losses > max_consecutive_losses:
+                        max_consecutive_losses = curr_consecutive_losses
+
+                balance += pnl
 
                 # حساب التراجع في رأس المال (Drawdown)
                 if balance > peak_balance:
@@ -144,7 +163,7 @@ class StrategyBacktester:
                     is_win=is_win,
                     reason=decision.reason
                 )
-                trades.push(trade) if hasattr(trades, 'push') else trades.append(trade)
+                trades.append(trade)
 
                 # قفز بعد الشمعة المنتهية لتفادي التداخل
                 i += self.expiry_candles
@@ -153,8 +172,8 @@ class StrategyBacktester:
 
         total_trades = len(trades)
         winning_trades = sum(1 for t in trades if t.is_win)
-        losing_trades = total_trades - winning_trades
-        win_rate = (winning_trades / total_trades * 100.0) if total_trades > 0 else 0.0
+        decisive_trades = winning_trades + losing_trades
+        win_rate = (winning_trades / decisive_trades * 100.0) if decisive_trades > 0 else 0.0
 
         profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else (99.0 if gross_profit > 0 else 0.0)
         avg_win = (gross_profit / winning_trades) if winning_trades > 0 else 0.0
@@ -173,5 +192,7 @@ class StrategyBacktester:
             max_drawdown_usd=round(max_drawdown_usd, 2),
             avg_win=round(avg_win, 2),
             avg_loss=round(avg_loss, 2),
+            draw_trades=draw_trades,
+            max_consecutive_losses=max_consecutive_losses,
             trades=trades
         )

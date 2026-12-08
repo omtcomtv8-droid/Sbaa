@@ -23,12 +23,53 @@ export interface PersistedAdminSession {
 export interface ActivationCodeResolveResult {
   record: ActivationCodeRecord | null;
   permissionDenied?: boolean;
+  databaseError?: string;
   updateTime?: string;
   fromCloud?: boolean;
+  existsInCloud?: boolean;
+}
+
+export interface PersistenceResult {
+  ok: boolean;
+  cloudSynced: boolean;
+  conflict?: boolean;
+  permissionDenied?: boolean;
+  databaseError?: boolean;
+  updateTime?: string;
+  error?: string;
+}
+
+export interface CodeInspectionResult {
+  success: boolean;
+  query: string;
+  normalizedCode: string;
+  firestoreDocId: string;
+  exists: boolean;
+  persistedInDatabase: boolean;
+  cloudChecked: boolean;
+  persistedInCloud: boolean;
+  persistedLocally: boolean;
+  status: 'EXISTS_UNUSED' | 'EXISTS_ACTIVE' | 'EXPIRED' | 'REVOKED' | 'DISABLED' | 'NOT_FOUND';
+  rawStatus: string;
+  statusLabelAr: string;
+  durationHours: number | null;
+  durationLabel: string | null;
+  maxDevices: number | null;
+  activeDevicesCount: number | null;
+  createdAt: string | null;
+  activatedAt: string | null;
+  expiresAt: string | null;
+  boundUserIdMasked: string | null;
+  boundUserEmailMasked: string | null;
+  projectId: string | null;
+  databaseId: string | null;
+  cloudError?: string;
+  warning?: string;
 }
 
 export interface CloudSyncSummary {
   success: boolean;
+  permissionDenied?: boolean;
   pushedCodes: number;
   pulledCodes: number;
   pulledUsers: number;
@@ -36,15 +77,38 @@ export interface CloudSyncSummary {
   error?: string;
 }
 
-function toCleanActivationCode(code: ActivationCodeRecord): Record<string, any> {
+export interface ActivationCodesWithStatusResult {
+  codes: ActivationCodeRecord[];
+  cloudConnected: boolean;
+  cloudPermissionDenied: boolean;
+  cloudError?: string;
+}
+
+function maskIdentifier(val?: string | null): string | null {
+  if (!val || typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes('@')) {
+    const [local, domain] = trimmed.split('@');
+    const prefix = local.slice(0, 2);
+    return `${prefix}***@${domain}`;
+  }
+  if (trimmed.length <= 6) return `${trimmed.slice(0, 2)}***`;
+  return `${trimmed.slice(0, 4)}***${trimmed.slice(-4)}`;
+}
+
+export function toCleanActivationCode(code: ActivationCodeRecord): Record<string, any> {
+  const rawDuration = Number(code.durationHours ?? 0);
+  const rawMaxDev = Number(code.maxDevices ?? 1);
+  const rawActiveDev = Number(code.activeDevicesCount ?? 0);
   return {
     id: String(code.id).slice(0, 128),
     code: String(code.code).slice(0, 64),
     status: code.status,
-    durationHours: Number(code.durationHours ?? 0),
+    durationHours: Number.isFinite(rawDuration) && rawDuration >= 0 ? rawDuration : 0,
     durationLabel: code.durationLabel ? String(code.durationLabel).slice(0, 128) : '',
-    maxDevices: Number(code.maxDevices ?? 1),
-    activeDevicesCount: Number(code.activeDevicesCount ?? 0),
+    maxDevices: Number.isFinite(rawMaxDev) && rawMaxDev >= 1 ? rawMaxDev : 1,
+    activeDevicesCount: Number.isFinite(rawActiveDev) && rawActiveDev >= 0 ? rawActiveDev : 0,
     boundUserId: code.boundUserId ?? null,
     boundUserEmail: code.boundUserEmail ?? null,
     createdAt: String(code.createdAt).slice(0, 64),
@@ -59,7 +123,7 @@ function toCleanActivationCode(code: ActivationCodeRecord): Record<string, any> 
   };
 }
 
-function toCleanUserProfile(user: UserRecord): Record<string, any> {
+export function toCleanUserProfile(user: UserRecord): Record<string, any> {
   const maskedCode =
     user.activeCode && user.activeCode.toUpperCase().replace(/[^A-Z0-9]/g, '') === 'SBAA0000'
       ? '••••••••'
@@ -83,7 +147,7 @@ function toCleanUserProfile(user: UserRecord): Record<string, any> {
   return payload;
 }
 
-function toCleanDeviceRecord(device: DeviceRecord): Record<string, any> {
+export function toCleanDeviceRecord(device: DeviceRecord): Record<string, any> {
   return {
     id: String(device.id).slice(0, 128),
     deviceId: String(device.deviceId).slice(0, 128),
@@ -106,7 +170,11 @@ function toCleanDeviceRecord(device: DeviceRecord): Record<string, any> {
   };
 }
 
-function toCleanSessionRecord(session: UserSessionRecord): Record<string, any> {
+export function toCleanSessionRecord(session: UserSessionRecord): Record<string, any> {
+  const safeCode =
+    session.codeId === 'code_master_sbaa0000'
+      ? '••••••••'
+      : session.code ?? null;
   return {
     id: String(session.id).slice(0, 256),
     sessionToken: String(session.sessionToken).slice(0, 256),
@@ -115,6 +183,7 @@ function toCleanSessionRecord(session: UserSessionRecord): Record<string, any> {
     deviceToken: session.deviceToken ? String(session.deviceToken).slice(0, 256) : null,
     deviceId: session.deviceId ? String(session.deviceId).slice(0, 128) : null,
     codeId: String(session.codeId).slice(0, 128),
+    code: safeCode ? String(safeCode).slice(0, 64) : null,
     expiresAt: String(session.expiresAt).slice(0, 64),
     status: session.status,
     createdAt: String(session.createdAt).slice(0, 64),
@@ -130,6 +199,7 @@ export class DatabaseService {
   private adminSessionsCache = new Map<string, PersistedAdminSession>();
   private codesCache = new Map<string, ActivationCodeRecord>();
   private usersCache = new Map<string, UserRecord>();
+  private cloudCreatedAtByUid = new Map<string, string>();
   private devicesCache = new Map<string, DeviceRecord>();
   private sessionsCache = new Map<string, UserSessionRecord>();
   private credentialsCache = new Map<string, UserApiCredentialRecord>();
@@ -378,10 +448,18 @@ export class DatabaseService {
   }
 
   // ================= ACTIVATION CODES =================
+  public getCloudConfigSummary(): { projectId: string | null; databaseId: string | null } {
+    const cfg = firestoreRest.getProjectConfig();
+    return {
+      projectId: cfg?.projectId || null,
+      databaseId: cfg?.firestoreDatabaseId || null,
+    };
+  }
+
   private findLocalActivationCode(codeOrId: string): ActivationCodeRecord | null {
     if (!codeOrId) return null;
     const norm = normalizeActivationCode(codeOrId);
-    if (norm.isMasterAdmin) {
+    if (norm.isMasterAdmin || codeOrId === 'code_master_sbaa0000') {
       return this.ensureMasterCode();
     }
 
@@ -404,16 +482,51 @@ export class DatabaseService {
     if (!codeOrId) return { record: null };
 
     const norm = normalizeActivationCode(codeOrId);
-    if (norm.isMasterAdmin) {
+    if (norm.isMasterAdmin || codeOrId === 'code_master_sbaa0000') {
       return { record: this.ensureMasterCode(), fromCloud: false };
     }
 
     const localCached = this.findLocalActivationCode(codeOrId);
 
     // Determine deterministic Firestore doc key (`SABAAXXXXXXXXXXXX`)
-    const docKey = localCached
+    let docKey = localCached
       ? normalizeActivationCode(localCached.code).firestoreDocId
       : norm.firestoreDocId;
+
+    // Cross-instance fallback: if caller passed a canonical `code_...` ID not yet in local cache,
+    // resolve its `code` field from Firestore via `id` query first.
+    if (idToken && !localCached && codeOrId.startsWith('code_') && !norm.isValidFormat) {
+      const idQuery = await firestoreRest.queryByField<ActivationCodeRecord>(
+        'activation_codes',
+        'id',
+        codeOrId,
+        idToken
+      );
+      if (idQuery.permissionDenied) {
+        return {
+          record: null,
+          permissionDenied: true,
+          fromCloud: true,
+          existsInCloud: true,
+        };
+      }
+      if (!idQuery.ok) {
+        return {
+          record: null,
+          databaseError: idQuery.error || 'تعذر البحث عن الكود في قاعدة البيانات السحابية.',
+          fromCloud: false,
+        };
+      }
+      if (idQuery.items.length === 0) {
+        return {
+          record: null,
+          fromCloud: true,
+          existsInCloud: false,
+        };
+      }
+      const matchedById = idQuery.items[0];
+      docKey = normalizeActivationCode(matchedById.code).firestoreDocId;
+    }
 
     if (idToken && docKey && !docKey.startsWith('CODE_')) {
       const cloudRes = await firestoreRest.getDocument<ActivationCodeRecord>(
@@ -424,33 +537,41 @@ export class DatabaseService {
 
       if (cloudRes.status === 'OK') {
         const cloudRecord = cloudRes.data;
-        const localTime = localCached ? new Date(localCached.updatedAt || 0).getTime() : -1;
-        const cloudTime = new Date(cloudRecord.updatedAt || 0).getTime();
-
-        // Always honor cloud if newer or if cloud is already redeemed/revoked/expired
-        if (
-          !localCached ||
-          cloudTime >= localTime ||
-          cloudRecord.status !== localCached.status
-        ) {
-          this.codesCache.set(cloudRecord.id, cloudRecord);
-          this.persistLocalState('activation_codes');
-          return { record: cloudRecord, updateTime: cloudRes.updateTime, fromCloud: true };
-        }
-        return { record: localCached, updateTime: cloudRes.updateTime, fromCloud: false };
+        this.codesCache.set(cloudRecord.id, cloudRecord);
+        this.persistLocalState('activation_codes');
+        return {
+          record: cloudRecord,
+          updateTime: cloudRes.updateTime,
+          fromCloud: true,
+          existsInCloud: true,
+        };
       }
 
       if (cloudRes.status === 'PERMISSION_DENIED') {
-        // Document exists in Firestore but rules denied non-admin access
-        // (i.e. already claimed/bound by another user or restricted to another email).
-        if (localCached) {
-          return { record: localCached, permissionDenied: true };
-        }
-        return { record: null, permissionDenied: true, fromCloud: true };
+        // Document exists in Firestore but non-admin caller is not the owner/pre-bound email.
+        return {
+          record: null,
+          permissionDenied: true,
+          fromCloud: true,
+          existsInCloud: true,
+        };
       }
 
-      if (cloudRes.status === 'NOT_FOUND' && localCached) {
-        return { record: localCached, fromCloud: false };
+      if (cloudRes.status === 'NOT_FOUND') {
+        // Unified DB check: if Firestore does not have the document, do NOT treat container-local orphan as valid.
+        return {
+          record: null,
+          fromCloud: true,
+          existsInCloud: false,
+        };
+      }
+
+      if (cloudRes.status === 'ERROR') {
+        return {
+          record: null,
+          databaseError: cloudRes.error,
+          fromCloud: false,
+        };
       }
     }
 
@@ -465,22 +586,188 @@ export class DatabaseService {
     return resolved.record;
   }
 
+  public async inspectCodeForAdmin(
+    rawCode: string,
+    idToken?: string
+  ): Promise<CodeInspectionResult> {
+    const cfg = this.getCloudConfigSummary();
+    const norm = normalizeActivationCode(rawCode);
+    const localMatch = this.findLocalActivationCode(rawCode);
+
+    if (norm.isMasterAdmin || rawCode.trim() === 'code_master_sbaa0000') {
+      const master = this.ensureMasterCode();
+      return {
+        success: true,
+        query: rawCode,
+        normalizedCode: '••••••••',
+        firestoreDocId: 'SBAA0000',
+        exists: true,
+        persistedInDatabase: true,
+        cloudChecked: Boolean(idToken),
+        persistedInCloud: true,
+        persistedLocally: true,
+        status: 'EXISTS_ACTIVE',
+        rawStatus: master.status,
+        statusLabelAr: 'موجود · نشط (دائم)',
+        durationHours: master.durationHours,
+        durationLabel: master.durationLabel,
+        maxDevices: master.maxDevices,
+        activeDevicesCount: master.activeDevicesCount,
+        createdAt: master.createdAt,
+        activatedAt: master.activatedAt || null,
+        expiresAt: null,
+        boundUserIdMasked: null,
+        boundUserEmailMasked: null,
+        projectId: cfg.projectId,
+        databaseId: cfg.databaseId,
+      };
+    }
+
+    const docKey = localMatch
+      ? normalizeActivationCode(localMatch.code).firestoreDocId
+      : norm.firestoreDocId;
+
+    let cloudRecord: ActivationCodeRecord | null = null;
+    let persistedInCloud = false;
+    let cloudChecked = false;
+    let cloudError: string | undefined;
+
+    if (idToken && docKey && !docKey.startsWith('CODE_')) {
+      cloudChecked = true;
+      const cloudRes = await firestoreRest.getDocument<ActivationCodeRecord>(
+        'activation_codes',
+        docKey,
+        idToken
+      );
+      if (cloudRes.status === 'OK') {
+        cloudRecord = cloudRes.data;
+        persistedInCloud = true;
+        this.codesCache.set(cloudRecord.id, cloudRecord);
+        this.persistLocalState('activation_codes');
+      } else if (cloudRes.status === 'PERMISSION_DENIED') {
+        cloudError = 'حساب Google الحالي لا يملك صلاحية المدير لفحص السحابة.';
+      } else if (cloudRes.status === 'ERROR') {
+        cloudError = cloudRes.error;
+      }
+    }
+
+    const record = cloudRecord || localMatch;
+    if (!record) {
+      return {
+        success: true,
+        query: rawCode,
+        normalizedCode: norm.formatted || norm.cleaned,
+        firestoreDocId: docKey,
+        exists: false,
+        persistedInDatabase: false,
+        cloudChecked,
+        persistedInCloud: false,
+        persistedLocally: false,
+        status: 'NOT_FOUND',
+        rawStatus: 'NOT_FOUND',
+        statusLabelAr: 'غير موجود في قاعدة البيانات',
+        durationHours: null,
+        durationLabel: null,
+        maxDevices: null,
+        activeDevicesCount: null,
+        createdAt: null,
+        activatedAt: null,
+        expiresAt: null,
+        boundUserIdMasked: null,
+        boundUserEmailMasked: null,
+        projectId: cfg.projectId,
+        databaseId: cfg.databaseId,
+        cloudError,
+      };
+    }
+
+    const nowMs = Date.now();
+    const isExpiredByDate = Boolean(
+      (record.expiresAt && new Date(record.expiresAt).getTime() <= nowMs) ||
+        (record.exactExpiration && new Date(record.exactExpiration).getTime() <= nowMs)
+    );
+
+    let effectiveStatus: CodeInspectionResult['status'];
+    let statusLabelAr: string;
+    if (record.status === 'REVOKED') {
+      effectiveStatus = 'REVOKED';
+      statusLabelAr = 'موجود · ملغى';
+    } else if (record.status === 'DISABLED') {
+      effectiveStatus = 'DISABLED';
+      statusLabelAr = 'موجود · معطل';
+    } else if (record.status === 'EXPIRED' || isExpiredByDate) {
+      effectiveStatus = 'EXPIRED';
+      statusLabelAr = 'موجود · منتهي الصلاحية';
+    } else if (record.status === 'ACTIVE') {
+      effectiveStatus = 'EXISTS_ACTIVE';
+      statusLabelAr = 'موجود · مفعّل';
+    } else {
+      effectiveStatus = 'EXISTS_UNUSED';
+      statusLabelAr = 'موجود · غير مستخدم';
+    }
+
+    const warning =
+      cloudChecked && !persistedInCloud && !cloudError
+        ? 'تنبيه: هذا الكود محفوظ محلياً فقط وغير موجود في قاعدة بيانات Firestore المشتركة.'
+        : !cloudChecked
+        ? 'ملاحظة: لم يتم ربط حساب Google للمالك لفحص السحابة مباشرة.'
+        : undefined;
+
+    return {
+      success: true,
+      query: rawCode,
+      normalizedCode: record.code,
+      firestoreDocId: normalizeActivationCode(record.code).firestoreDocId,
+      exists: true,
+      persistedInDatabase: cloudChecked ? persistedInCloud : Boolean(localMatch),
+      cloudChecked,
+      persistedInCloud,
+      persistedLocally: Boolean(localMatch),
+      status: effectiveStatus,
+      rawStatus: isExpiredByDate && record.status !== 'REVOKED' ? 'EXPIRED' : record.status,
+      statusLabelAr,
+      durationHours: record.durationHours,
+      durationLabel: record.durationLabel,
+      maxDevices: record.maxDevices,
+      activeDevicesCount: record.activeDevicesCount,
+      createdAt: record.createdAt,
+      activatedAt: record.activatedAt || null,
+      expiresAt: record.expiresAt || record.exactExpiration || null,
+      boundUserIdMasked: maskIdentifier(record.boundUserId),
+      boundUserEmailMasked: maskIdentifier(record.boundUserEmail),
+      projectId: cfg.projectId,
+      databaseId: cfg.databaseId,
+      cloudError,
+      warning,
+    };
+  }
+
   public async saveActivationCode(
     code: ActivationCodeRecord,
     idToken?: string,
-    expectedUpdateTime?: string
-  ): Promise<{ ok: boolean; cloudSynced: boolean; conflict?: boolean; error?: string }> {
-    this.codesCache.set(code.id, code);
-    this.persistLocalState('activation_codes');
-
+    expectedUpdateTime?: string,
+    requireCloud = false
+  ): Promise<PersistenceResult> {
     const isMaster =
       code.id === 'code_master_sbaa0000' ||
       normalizeActivationCode(code.code).isMasterAdmin;
     if (isMaster) {
+      this.codesCache.set(code.id, code);
+      this.persistLocalState('activation_codes');
       return { ok: true, cloudSynced: false };
     }
 
     if (!idToken) {
+      if (requireCloud) {
+        return {
+          ok: false,
+          cloudSynced: false,
+          permissionDenied: true,
+          error: 'يلزم مصادقة حساب المالك عبر Google (المزامنة السحابية) لحفظ الكود في قاعدة البيانات المشتركة.',
+        };
+      }
+      this.codesCache.set(code.id, code);
+      this.persistLocalState('activation_codes');
       return { ok: true, cloudSynced: false };
     }
 
@@ -494,35 +781,207 @@ export class DatabaseService {
     );
 
     if (writeRes.status === 'OK') {
-      return { ok: true, cloudSynced: true };
+      this.codesCache.set(code.id, code);
+      this.persistLocalState('activation_codes');
+      return { ok: true, cloudSynced: true, updateTime: writeRes.updateTime };
     }
+
     if (writeRes.status === 'CONFLICT') {
       return { ok: false, cloudSynced: false, conflict: true, error: writeRes.error };
     }
-    console.warn('[DatabaseService] Firestore saveActivationCode warning:', writeRes.error);
-    return { ok: true, cloudSynced: false, error: writeRes.error };
+
+    if (writeRes.status === 'PERMISSION_DENIED') {
+      if (!requireCloud) {
+        this.codesCache.set(code.id, code);
+        this.persistLocalState('activation_codes');
+      }
+      return {
+        ok: false,
+        cloudSynced: false,
+        permissionDenied: true,
+        error: writeRes.error || 'حساب Google الحالي غير مخول للكتابة في قاعدة الأكواد.',
+      };
+    }
+
+    console.warn('[DatabaseService] Firestore saveActivationCode error:', writeRes.error);
+    if (!requireCloud) {
+      this.codesCache.set(code.id, code);
+      this.persistLocalState('activation_codes');
+    }
+    return {
+      ok: false,
+      cloudSynced: false,
+      databaseError: true,
+      error: writeRes.error || 'تعذر حفظ الكود في قاعدة البيانات السحابية.',
+    };
+  }
+
+  public async persistActivationAtomicTransaction(params: {
+    idToken?: string;
+    codeRecord: ActivationCodeRecord;
+    codeUpdateTime?: string;
+    isMasterAdmin: boolean;
+    deviceRecord: DeviceRecord;
+    userRecord: UserRecord;
+    sessionRecord?: UserSessionRecord;
+  }): Promise<PersistenceResult> {
+    const {
+      idToken,
+      codeRecord,
+      codeUpdateTime,
+      isMasterAdmin,
+      deviceRecord,
+      userRecord,
+      sessionRecord,
+    } = params;
+
+    if (!idToken) {
+      return {
+        ok: false,
+        cloudSynced: false,
+        permissionDenied: true,
+        error: 'رمز مصادقة Google مطلوب لإتمام التفعيل في قاعدة البيانات.',
+      };
+    }
+
+    // Preserve Firestore immutable createdAt on users/{uid} if the user doc already exists
+    const cloudUserRes = await firestoreRest.getDocument<UserRecord>(
+      'users',
+      userRecord.uid,
+      idToken
+    );
+    if (cloudUserRes.status === 'OK' && cloudUserRes.data?.createdAt) {
+      this.cloudCreatedAtByUid.set(userRecord.uid, cloudUserRes.data.createdAt);
+      userRecord.createdAt = cloudUserRes.data.createdAt;
+    } else if (cloudUserRes.status === 'PERMISSION_DENIED') {
+      return {
+        ok: false,
+        cloudSynced: false,
+        permissionDenied: true,
+        error: cloudUserRes.error || 'خطأ في صلاحيات حساب Google.',
+      };
+    } else if (cloudUserRes.status === 'ERROR') {
+      return {
+        ok: false,
+        cloudSynced: false,
+        databaseError: true,
+        error: cloudUserRes.error,
+      };
+    }
+
+    const writes: Array<{
+      collectionName: string;
+      docId: string;
+      data: Record<string, any>;
+      currentDocument?: { updateTime?: string; exists?: boolean };
+    }> = [];
+
+    if (!isMasterAdmin) {
+      const docKey = normalizeActivationCode(codeRecord.code).firestoreDocId;
+      writes.push({
+        collectionName: 'activation_codes',
+        docId: docKey,
+        data: toCleanActivationCode(codeRecord),
+        currentDocument: codeUpdateTime ? { updateTime: codeUpdateTime } : { exists: true },
+      });
+    }
+
+    writes.push({
+      collectionName: 'devices',
+      docId: deviceRecord.id,
+      data: toCleanDeviceRecord(deviceRecord),
+    });
+
+    writes.push({
+      collectionName: 'users',
+      docId: userRecord.uid,
+      data: toCleanUserProfile(userRecord),
+    });
+
+    if (sessionRecord) {
+      writes.push({
+        collectionName: 'sessions',
+        docId: sessionRecord.sessionToken,
+        data: toCleanSessionRecord(sessionRecord),
+      });
+    }
+
+    const commitRes = await firestoreRest.commitWrites(writes, idToken);
+    if (commitRes.status === 'CONFLICT') {
+      return { ok: false, cloudSynced: false, conflict: true, error: commitRes.error };
+    }
+    if (commitRes.status === 'PERMISSION_DENIED') {
+      return { ok: false, cloudSynced: false, permissionDenied: true, error: commitRes.error };
+    }
+    if (commitRes.status === 'ERROR') {
+      return { ok: false, cloudSynced: false, databaseError: true, error: commitRes.error };
+    }
+
+    // Commit local caches ONLY AFTER atomic cloud persistence succeeds
+    this.codesCache.set(codeRecord.id, codeRecord);
+    this.devicesCache.set(deviceRecord.id, deviceRecord);
+    this.usersCache.set(userRecord.uid, userRecord);
+    this.cloudCreatedAtByUid.set(userRecord.uid, userRecord.createdAt);
+    if (sessionRecord) {
+      this.sessionsCache.set(sessionRecord.sessionToken, sessionRecord);
+    }
+    this.persistLocalState('activation_codes');
+    this.persistLocalState('devices');
+    this.persistLocalState('users');
+    if (sessionRecord) {
+      this.persistLocalState('sessions');
+    }
+
+    return { ok: true, cloudSynced: true };
+  }
+
+  public async deleteActivationCodeWithStatus(
+    codeId: string,
+    idToken?: string
+  ): Promise<PersistenceResult & { notFound?: boolean }> {
+    const existing =
+      this.findLocalActivationCode(codeId) ||
+      (await this.getActivationCode(codeId, idToken));
+    if (!existing) {
+      return { ok: false, cloudSynced: false, notFound: true, error: 'Activation code not found.' };
+    }
+    if (idToken && existing.id !== 'code_master_sbaa0000') {
+      const docKey = normalizeActivationCode(existing.code).firestoreDocId;
+      const delRes = await firestoreRest.deleteDocument('activation_codes', docKey, idToken);
+      if (!delRes.ok) {
+        return {
+          ok: false,
+          cloudSynced: false,
+          permissionDenied: delRes.permissionDenied,
+          databaseError: !delRes.permissionDenied,
+          error: delRes.error || 'تعذر حذف الكود من قاعدة البيانات السحابية.',
+        };
+      }
+    }
+    this.codesCache.delete(existing.id);
+    this.persistLocalState('activation_codes');
+    return { ok: true, cloudSynced: Boolean(idToken) };
   }
 
   public async deleteActivationCode(codeId: string, idToken?: string): Promise<boolean> {
-    const existing = await this.getActivationCode(codeId, idToken);
-    if (!existing) return false;
-    this.codesCache.delete(existing.id);
-    this.persistLocalState('activation_codes');
-
-    if (idToken && existing.id !== 'code_master_sbaa0000') {
-      const docKey = normalizeActivationCode(existing.code).firestoreDocId;
-      await firestoreRest.deleteDocument('activation_codes', docKey, idToken);
-    }
-    return true;
+    const res = await this.deleteActivationCodeWithStatus(codeId, idToken);
+    return res.ok;
   }
 
-  public async getAllActivationCodes(idToken?: string): Promise<ActivationCodeRecord[]> {
+  public async getAllActivationCodesWithStatus(
+    idToken?: string
+  ): Promise<ActivationCodesWithStatusResult> {
+    let cloudConnected = false;
+    let cloudPermissionDenied = false;
+    let cloudError: string | undefined;
+
     if (idToken) {
       const cloudRes = await firestoreRest.listCollection<ActivationCodeRecord>(
         'activation_codes',
         idToken
       );
       if (cloudRes.ok) {
+        cloudConnected = true;
         for (const item of cloudRes.items) {
           if (!item || item.id === 'code_master_sbaa0000') continue;
           const prev = this.codesCache.get(item.id);
@@ -534,16 +993,32 @@ export class DatabaseService {
           }
         }
         this.persistLocalState('activation_codes');
+      } else {
+        cloudConnected = false;
+        cloudPermissionDenied = Boolean(cloudRes.permissionDenied);
+        cloudError = cloudRes.error;
       }
     }
 
     const devices = Array.from(this.devicesCache.values());
-    return Array.from(this.codesCache.values())
+    const codes = Array.from(this.codesCache.values())
       .map((code) => ({
         ...code,
         activeDevicesCount: devices.filter((d) => d.codeId === code.id && d.status === 'ACTIVE').length,
       }))
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    return {
+      codes,
+      cloudConnected,
+      cloudPermissionDenied,
+      cloudError,
+    };
+  }
+
+  public async getAllActivationCodes(idToken?: string): Promise<ActivationCodeRecord[]> {
+    const res = await this.getAllActivationCodesWithStatus(idToken);
+    return res.codes;
   }
 
   /**
@@ -553,11 +1028,12 @@ export class DatabaseService {
     if (!adminIdToken) {
       return {
         success: false,
+        permissionDenied: false,
         pushedCodes: 0,
         pulledCodes: 0,
         pulledUsers: 0,
         pulledDevices: 0,
-        error: 'Firebase Google ID token required for cloud sync.',
+        error: 'يلزم ربط حساب Google المعتمد للمالك لتفعيل المزامنة السحابية.',
       };
     }
 
@@ -568,11 +1044,14 @@ export class DatabaseService {
     if (!cloudCodesRes.ok) {
       return {
         success: false,
+        permissionDenied: Boolean(cloudCodesRes.permissionDenied),
         pushedCodes: 0,
         pulledCodes: 0,
         pulledUsers: 0,
         pulledDevices: 0,
-        error: cloudCodesRes.error || 'Firestore admin list denied. Sign in with owner Google account.',
+        error:
+          cloudCodesRes.error ||
+          'حساب Google الحالي غير مخول للمزامنة السحابية الإدارية. يرجى التبديل إلى حساب المالك المعتمد.',
       };
     }
 
@@ -599,7 +1078,19 @@ export class DatabaseService {
           toCleanActivationCode(localCode),
           adminIdToken
         );
-        if (wr.status === 'OK') pushedCodes++;
+        if (wr.status === 'OK') {
+          pushedCodes++;
+        } else if (wr.status === 'PERMISSION_DENIED') {
+          return {
+            success: false,
+            permissionDenied: true,
+            pushedCodes,
+            pulledCodes,
+            pulledUsers: 0,
+            pulledDevices: 0,
+            error: wr.error,
+          };
+        }
       }
     }
 
@@ -647,6 +1138,7 @@ export class DatabaseService {
 
     return {
       success: true,
+      permissionDenied: false,
       pushedCodes,
       pulledCodes,
       pulledUsers,
@@ -661,6 +1153,9 @@ export class DatabaseService {
       const cloudRes = await firestoreRest.getDocument<UserRecord>('users', uid, idToken);
       if (cloudRes.status === 'OK') {
         const cloudUser = cloudRes.data;
+        if (cloudUser.createdAt) {
+          this.cloudCreatedAtByUid.set(uid, cloudUser.createdAt);
+        }
         const localTime = cached ? new Date(cached.updatedAt || 0).getTime() : -1;
         const cloudTime = new Date(cloudUser.updatedAt || 0).getTime();
         if (!cached || cloudTime >= localTime) {
@@ -668,12 +1163,30 @@ export class DatabaseService {
           this.persistLocalState('users');
           return cloudUser;
         }
+        if (cached && cloudUser.createdAt && cached.createdAt !== cloudUser.createdAt) {
+          cached.createdAt = cloudUser.createdAt;
+          this.usersCache.set(cached.uid, cached);
+          this.persistLocalState('users');
+        }
       }
     }
     return cached;
   }
 
-  public async saveUser(user: UserRecord, idToken?: string): Promise<void> {
+  public async saveUser(user: UserRecord, idToken?: string): Promise<PersistenceResult> {
+    if (idToken) {
+      const knownCreatedAt = this.cloudCreatedAtByUid.get(user.uid);
+      if (knownCreatedAt) {
+        user.createdAt = knownCreatedAt;
+      } else {
+        const existingCloud = await firestoreRest.getDocument<UserRecord>('users', user.uid, idToken);
+        if (existingCloud.status === 'OK' && existingCloud.data?.createdAt) {
+          this.cloudCreatedAtByUid.set(user.uid, existingCloud.data.createdAt);
+          user.createdAt = existingCloud.data.createdAt;
+        }
+      }
+    }
+
     this.usersCache.set(user.uid, user);
     this.persistLocalState('users');
 
@@ -685,9 +1198,19 @@ export class DatabaseService {
         idToken
       );
       if (res.status !== 'OK') {
-        console.warn('[DatabaseService] Firestore saveUser warning:', res.error);
+        console.warn('[DatabaseService] Firestore saveUser error:', res.error);
+        return {
+          ok: false,
+          cloudSynced: false,
+          permissionDenied: res.status === 'PERMISSION_DENIED',
+          databaseError: res.status === 'ERROR',
+          error: res.error,
+        };
       }
+      this.cloudCreatedAtByUid.set(user.uid, user.createdAt);
+      return { ok: true, cloudSynced: true, updateTime: res.updateTime };
     }
+    return { ok: true, cloudSynced: false };
   }
 
   public async getAllUsers(idToken?: string): Promise<UserRecord[]> {
@@ -791,7 +1314,7 @@ export class DatabaseService {
     return Array.from(this.devicesCache.values());
   }
 
-  public async saveDevice(device: DeviceRecord, idToken?: string): Promise<void> {
+  public async saveDevice(device: DeviceRecord, idToken?: string): Promise<PersistenceResult> {
     this.devicesCache.set(device.id, device);
     this.persistLocalState('devices');
 
@@ -803,9 +1326,18 @@ export class DatabaseService {
         idToken
       );
       if (res.status !== 'OK') {
-        console.warn('[DatabaseService] Firestore saveDevice warning:', res.error);
+        console.warn('[DatabaseService] Firestore saveDevice error:', res.error);
+        return {
+          ok: false,
+          cloudSynced: false,
+          permissionDenied: res.status === 'PERMISSION_DENIED',
+          databaseError: res.status === 'ERROR',
+          error: res.error,
+        };
       }
+      return { ok: true, cloudSynced: true, updateTime: res.updateTime };
     }
+    return { ok: true, cloudSynced: false };
   }
 
   // ================= SESSIONS =================
@@ -831,7 +1363,7 @@ export class DatabaseService {
     return cached;
   }
 
-  public async saveSession(session: UserSessionRecord, idToken?: string): Promise<void> {
+  public async saveSession(session: UserSessionRecord, idToken?: string): Promise<PersistenceResult> {
     this.sessionsCache.set(session.sessionToken, session);
     this.persistLocalState('sessions');
 
@@ -843,9 +1375,18 @@ export class DatabaseService {
         idToken
       );
       if (res.status !== 'OK') {
-        console.warn('[DatabaseService] Firestore saveSession warning:', res.error);
+        console.warn('[DatabaseService] Firestore saveSession error:', res.error);
+        return {
+          ok: false,
+          cloudSynced: false,
+          permissionDenied: res.status === 'PERMISSION_DENIED',
+          databaseError: res.status === 'ERROR',
+          error: res.error,
+        };
       }
+      return { ok: true, cloudSynced: true, updateTime: res.updateTime };
     }
+    return { ok: true, cloudSynced: false };
   }
 
   public async invalidateUserSessions(userId: string, idToken?: string): Promise<void> {

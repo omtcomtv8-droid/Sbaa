@@ -159,6 +159,11 @@ class PocketOptionConnectionServiceClass {
     return this.latestAuthDiagnostic;
   }
 
+  public clearDiagnostics(): void {
+    this.authDiagnosticsLog = [];
+    this.latestAuthDiagnostic = null;
+  }
+
   public onDiagnostic(listener: (entry: AuthDiagnosticEntry) => void): () => void {
     this.diagnosticListeners.push(listener);
     return () => {
@@ -201,9 +206,16 @@ class PocketOptionConnectionServiceClass {
    */
   public async connect(params: ConnectParams): Promise<ConnectionResult> {
     const targetEndpoint = params.endpoint || 'wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket';
+    const preParsed = parsePocketOptionTokenInput(params.sessionToken, params.uid);
+    const effectiveIsDemo =
+      params.isDemo !== undefined
+        ? Boolean(params.isDemo)
+        : preParsed.payloadDetectedMode
+        ? preParsed.payloadDetectedMode === 'DEMO'
+        : false;
     const analysis = PocketOptionConnectionServiceClass.analyzeCredentials(
       params.sessionToken,
-      params.isDemo,
+      effectiveIsDemo,
       params.uid,
       targetEndpoint
     );
@@ -508,6 +520,17 @@ class PocketOptionConnectionServiceClass {
 
         const isAuthSuccess = Boolean(data.success || data.authVerified || diag?.authVerified);
         const resolvedUid = data.account?.uid || (data.uid ? String(data.uid) : diag?.account.uidMasked || null);
+        const resolvedMode: AccountModeType =
+          (diag?.account as any)?.accountMode === 'DEMO' || (diag?.account as any)?.accountMode === 'REAL'
+            ? (diag?.account as any).accountMode
+            : data.accountMode === 'DEMO' || data.accountMode === 'REAL'
+            ? data.accountMode
+            : diag?.account?.isDemo === true
+            ? 'DEMO'
+            : diag?.account?.isDemo === false
+            ? 'REAL'
+            : requestedMode;
+        const resolvedIsDemo = resolvedMode === 'DEMO';
 
         // Sequence: Socket Connected -> Auth Accepted -> PO_CONNECTION_AUTHENTICATED
         if (isAuthSuccess) {
@@ -515,7 +538,7 @@ class PocketOptionConnectionServiceClass {
           pocketOptionSessionStore.setAuthenticated({
             generation: effectiveGen,
             accountId: resolvedUid,
-            accountMode: requestedMode,
+            accountMode: resolvedMode,
             connectionId: data.connectionId || diag?.connectionId || null,
           });
 
@@ -530,12 +553,12 @@ class PocketOptionConnectionServiceClass {
             pocketOptionSessionStore.setVerifiedBalance({
               generation: effectiveGen,
               balance: Number(rawBal),
-              accountMode: requestedMode,
+              accountMode: resolvedMode,
               currency: data.account?.currency || diag?.account.currency || 'USD',
             });
             accountStore.setVerifiedAccountData({
               accountId: resolvedUid,
-              accountMode: requestedMode,
+              accountMode: resolvedMode,
               balance: Number(rawBal),
               currency: data.account?.currency || diag?.account.currency || 'USD',
               connectionId: data.connectionId || diag?.connectionId || null,
@@ -554,8 +577,8 @@ class PocketOptionConnectionServiceClass {
             attemptId,
             generation: effectiveGen,
             endpoint: targetEndpoint,
-            accountMode: requestedMode,
-            isDemo: analysis.isDemo,
+            accountMode: resolvedMode,
+            isDemo: resolvedIsDemo,
             uid: resolvedUid ? Number(resolvedUid) || analysis.targetUid : analysis.targetUid,
             uidMasked: PocketOptionConnectionServiceClass.maskUid(resolvedUid || analysis.targetUid),
             sessionMasked: PocketOptionConnectionServiceClass.maskSecret(analysis.cleanSession),
@@ -570,7 +593,7 @@ class PocketOptionConnectionServiceClass {
 
           console.info(
             `[PO-AUTH-DIAGNOSTIC] Authentication Verified by Broker:\n` +
-            `  Account ID: ${resolvedUid} | Mode: ${requestedMode}\n` +
+            `  Account ID: ${resolvedUid} | Mode: ${resolvedMode}\n` +
             `  Connection ID: ${data.connectionId || diag?.connectionId}\n` +
             `  Balance: ${hasBalance ? '$' + Number(rawBal).toFixed(2) : 'Awaiting balance push'}`
           );
@@ -580,7 +603,7 @@ class PocketOptionConnectionServiceClass {
             state: 'PO_CONNECTION_AUTHENTICATED',
             accountId: resolvedUid,
             balance: hasBalance ? Number(rawBal) : null,
-            accountMode: requestedMode,
+            accountMode: resolvedMode,
             connectionId: data.connectionId || diag?.connectionId || null,
             generation: effectiveGen,
             timestamp: Date.now(),
@@ -665,16 +688,63 @@ class PocketOptionConnectionServiceClass {
   /**
    * Disconnect Pocket Option session cleanly
    */
-  public async disconnect(): Promise<void> {
+  public async disconnect(deleteRecord = false): Promise<void> {
     this.cancelPending('Manual disconnect');
     pocketOptionSessionStore.disconnect();
     accountStore.resetConnection('DISCONNECTED', 'تم قطع الاتصال بالمنصة يدويًا');
 
     try {
-      await safeFetchJson('/api/account/disconnect', { method: 'POST' });
+      await safeFetchJson('/api/ssd/disconnect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deleteRecord }),
+      });
     } catch (err) {
       console.warn('[PocketOptionConnectionService] Notice on disconnect:', err);
     }
+  }
+
+  public async getSsdConnection(): Promise<{
+    ok: boolean;
+    connected: boolean;
+    connection: any | null;
+    diagnostics?: DiagnosticsInfo | null;
+    error?: string;
+  }> {
+    const res = await safeFetchJson<any>('/api/ssd/connection');
+    return {
+      ok: Boolean(res.ok && res.data?.success),
+      connected: Boolean(res.data?.connected),
+      connection: res.data?.connection || null,
+      diagnostics: res.data?.diagnostics || null,
+      error: res.data?.error || res.error,
+    };
+  }
+
+  public async fetchSsdBalance(): Promise<{
+    ok: boolean;
+    balance: number | null;
+    error?: string;
+    connection?: any | null;
+  }> {
+    const res = await safeFetchJson<any>('/api/ssd/balance');
+    return {
+      ok: Boolean(res.ok && res.data?.success),
+      balance: typeof res.data?.balance === 'number' ? res.data.balance : null,
+      error: res.data?.error || res.error,
+      connection: res.data?.connection || null,
+    };
+  }
+
+  public async deleteSsdConnection(): Promise<{ ok: boolean; error?: string }> {
+    this.cancelPending('Connection deleted');
+    pocketOptionSessionStore.disconnect();
+    accountStore.resetConnection('DISCONNECTED', 'تم حذف ربط حساب SSD الخاص بك');
+    const res = await safeFetchJson<any>('/api/ssd/connection', { method: 'DELETE' });
+    return {
+      ok: Boolean(res.ok && res.data?.success),
+      error: res.data?.error || res.error,
+    };
   }
 
   /**

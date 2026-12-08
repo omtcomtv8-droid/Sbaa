@@ -71,16 +71,20 @@ export interface BacktestOverlayReport {
 }
 
 const SUPPORTED_BACKTEST_STRATEGIES = [
-  { id: 'confluence', nameAr: 'توافق الاستراتيجيات الشامل (Confluence Matrix)', nameEn: '21 Strategy Confluence Matrix' },
-  { id: 'ema_trend', nameAr: 'متابعة اتجاه المتوسطات (EMA 9 / 21 / 200)', nameEn: 'EMA Trend Following (9 / 21 / 200)' },
-  { id: 'rsi_macd', nameAr: 'زخم RSI + تأكيد الماكد (RSI 14 + MACD)', nameEn: 'RSI Momentum + MACD Confirmation' },
-  { id: 'bollinger_bands', nameAr: 'ارتداد وانفجار بولينجر باند (20, 2)', nameEn: 'Bollinger Bands Mean Reversion' },
+  { id: 'confluence', nameAr: 'توافق الاستراتيجيات الشامل (Confluence Matrix)', nameEn: '26 Strategy Confluence Matrix' },
+  { id: 'ema_trend', nameAr: 'متابعة اتجاه المتوسطات (EMA 9 / 21 / 50)', nameEn: 'EMA Trend Following (9 / 21 / 50)' },
+  { id: 'rsi_momentum', nameAr: 'زخم RSI وتأكيد الاتجاه', nameEn: 'RSI Momentum Expansion' },
+  { id: 'rsi_reversal', nameAr: 'ارتداد تشبع RSI العكسي', nameEn: 'RSI Mean Reversion' },
+  { id: 'macd', nameAr: 'تقاطع وزخم الماكد (MACD)', nameEn: 'MACD Trend & Cross' },
+  { id: 'bollinger_bounce', nameAr: 'ارتداد وانفجار بولينجر باند (20, 2)', nameEn: 'Bollinger Bands Bounce' },
   { id: 'support_resistance', nameAr: 'الدعوم والمقاومات الأفقية (S/R Break & Bounce)', nameEn: 'Support & Resistance Key Levels' },
   { id: 'breakout', nameAr: 'استراتيجية الاختراق السعري (Donchian / ATR)', nameEn: 'Range Breakout with ATR Momentum' },
-  { id: 'smc', nameAr: 'مفاهيم الأموال الذكية (SMC / BOS & Order Blocks)', nameEn: 'Smart Money Concepts (SMC / BOS)' },
-  { id: 'price_action', nameAr: 'شموع البرايس أكشن (Pinbar / Engulfing)', nameEn: 'Price Action Patterns (Pinbar / Engulfing)' },
+  { id: 'market_structure', nameAr: 'مفاهيم الأموال الذكية وكسر الهيكل (BOS / CHoCH)', nameEn: 'Market Structure (BOS / CHoCH)' },
+  { id: 'price_action', nameAr: 'شموع البرايس أكشن (Pinbar / Wick Rejection)', nameEn: 'Price Action Wick Dynamics' },
   { id: 'supertrend', nameAr: 'مؤشر سوبر تريند المطور (SuperTrend 10, 3)', nameEn: 'SuperTrend Trend Direction' },
   { id: 'stochastic', nameAr: 'مؤشر ستوكاستيك للتشبع (Stochastic 14, 3, 3)', nameEn: 'Stochastic Overbought / Oversold' },
+  { id: 'turtle_pro', nameAr: 'استراتيجية السلاحف الاحترافية (Richard Dennis Turtle Pro)', nameEn: 'Richard Dennis Turtle Trading Pro (S1/S2)' },
+  { id: 'ptj_pro', nameAr: 'استراتيجية بول تيودور جونز الاحترافية (Paul Tudor Jones PRO)', nameEn: 'Paul Tudor Jones PRO System (SMA200/EMA50)' },
 ];
 
 export const StrategyScoreTable: React.FC<StrategyScoreTableProps> = ({
@@ -185,13 +189,13 @@ export const StrategyScoreTable: React.FC<StrategyScoreTableProps> = ({
         setTradeFeedback({
           type: 'success',
           message: isRTL
-            ? `تم تنفيذ صفقة المحاكاة التجريبية بنجاح! رقم التذكرة: #${ticket}`
-            : `Demo simulation trade opened successfully! Ticket: #${ticket}`,
+            ? `تم تنفيذ الصفقة بنجاح! رقم التذكرة: #${ticket}`
+            : `Trade opened successfully! Ticket: #${ticket}`,
         });
       } else {
         setTradeFeedback({
           type: 'error',
-          message: data.error || res.error || (isRTL ? 'فشل إرسال صفقة المحاكاة' : 'Failed to send simulation deal'),
+          message: data.error || res.error || (isRTL ? 'فشل إرسال الصفقة' : 'Failed to open deal'),
         });
       }
     } catch (err: any) {
@@ -300,76 +304,155 @@ export const StrategyScoreTable: React.FC<StrategyScoreTableProps> = ({
     let grossProfit = 0;
     let grossLoss = 0;
 
-    const minLookback = 20;
+    const minLookback = Math.max(26, strategyId === 'macd' || strategyId === 'confluence' ? 35 : 22);
     let i = minLookback;
 
     while (i < rawCandles.length - durationCandles) {
       const slice = rawCandles.slice(0, i + 1);
       const curr = rawCandles[i];
+      const prev = rawCandles[i - 1];
       const closes = slice.map((c) => c.close);
 
       let action: 'call' | 'put' | null = null;
       let reason = '';
 
-      if (strategyId === 'ema_trend' || strategyId === 'confluence') {
+      if (strategyId === 'ema_trend') {
         const ema9 = calcEma(closes, 9);
         const ema21 = calcEma(closes, 21);
-        if (ema9 > ema21 && curr.close > ema9) {
-          action = 'call';
-          reason = 'تقاطع إيجابي EMA 9 > 21 مع إغلاق صاعد';
-        } else if (ema9 < ema21 && curr.close < ema9) {
-          action = 'put';
-          reason = 'تقاطع سلبي EMA 9 < 21 مع إغلاق هابط';
+        if (ema9 !== null && ema21 !== null) {
+          if (ema9 > ema21 && curr.close > ema9 && curr.close > curr.open) {
+            action = 'call';
+            reason = 'تقاطع إيجابي EMA 9 > 21 مع إغلاق صاعد';
+          } else if (ema9 < ema21 && curr.close < ema9 && curr.close < curr.open) {
+            action = 'put';
+            reason = 'تقاطع سلبي EMA 9 < 21 مع إغلاق هابط';
+          }
         }
-      } else if (strategyId === 'rsi_macd') {
+      } else if (strategyId === 'macd') {
+        const macdNow = calcMacd(closes);
+        const macdPrev = calcMacd(closes.slice(0, -1));
+        if (macdNow && macdPrev) {
+          if (macdPrev.macd <= macdPrev.signal && macdNow.macd > macdNow.signal && curr.close > curr.open) {
+            action = 'call';
+            reason = 'تقاطع MACD فوق خط الإشارة مع زخم صاعد';
+          } else if (macdPrev.macd >= macdPrev.signal && macdNow.macd < macdNow.signal && curr.close < curr.open) {
+            action = 'put';
+            reason = 'تقاطع MACD أسفل خط الإشارة مع زخم هابط';
+          }
+        }
+      } else if (strategyId === 'stochastic') {
+        const stNow = calcStochastic(slice, 14, 3, 3);
+        const stPrev = calcStochastic(slice.slice(0, -1), 14, 3, 3);
+        if (stNow && stPrev) {
+          if (stNow.k < 30 && stPrev.k <= stPrev.d && stNow.k > stNow.d && curr.close > curr.open) {
+            action = 'call';
+            reason = `تقاطع ستوكاستيك صاعد (${stNow.k.toFixed(1)}/${stNow.d.toFixed(1)})`;
+          } else if (stNow.k > 70 && stPrev.k >= stPrev.d && stNow.k < stNow.d && curr.close < curr.open) {
+            action = 'put';
+            reason = `تقاطع ستوكاستيك هابط (${stNow.k.toFixed(1)}/${stNow.d.toFixed(1)})`;
+          }
+        }
+      } else if (strategyId === 'supertrend') {
+        const st = calcSuperTrend(slice, 10, 3);
+        if (st && st.flipped) {
+          if (st.trend === 'BULLISH' && curr.close > curr.open) {
+            action = 'call';
+            reason = 'تحول SuperTrend (10,3) إلى صاعد مع إغلاق مؤكد';
+          } else if (st.trend === 'BEARISH' && curr.close < curr.open) {
+            action = 'put';
+            reason = 'تحول SuperTrend (10,3) إلى هابط مع إغلاق مؤكد';
+          }
+        }
+      } else if (strategyId === 'confluence') {
+        const ema9 = calcEma(closes, 9);
+        const ema21 = calcEma(closes, 21);
         const rsi = calcRsi(closes, 14);
-        if (rsi < 36 && curr.close > curr.open) {
-          action = 'call';
-          reason = `ذروة بيع RSI (${rsi.toFixed(1)}) مع ارتداد شمعة`;
-        } else if (rsi > 64 && curr.close < curr.open) {
-          action = 'put';
-          reason = `ذروة شراء RSI (${rsi.toFixed(1)}) مع هبوط شمعة`;
+        const macdNow = calcMacd(closes);
+        if (ema9 !== null && ema21 !== null && rsi !== null && macdNow) {
+          const bullVotes =
+            (ema9 > ema21 ? 1 : 0) +
+            (rsi > 52 && rsi < 75 ? 1 : 0) +
+            (macdNow.histogram > 0 ? 1 : 0) +
+            (curr.close > curr.open ? 1 : 0);
+          const bearVotes =
+            (ema9 < ema21 ? 1 : 0) +
+            (rsi < 48 && rsi > 25 ? 1 : 0) +
+            (macdNow.histogram < 0 ? 1 : 0) +
+            (curr.close < curr.open ? 1 : 0);
+          if (bullVotes >= 4) {
+            action = 'call';
+            reason = 'توافق صاعد متعدد المؤشرات (EMA + RSI + MACD)';
+          } else if (bearVotes >= 4) {
+            action = 'put';
+            reason = 'توافق هابط متعدد المؤشرات (EMA + RSI + MACD)';
+          }
         }
-      } else if (strategyId === 'bollinger_bands') {
+      } else if (strategyId === 'rsi_macd' || strategyId === 'rsi_reversal' || strategyId === 'rsi_momentum') {
+        const rsi = calcRsi(closes, 14);
+        if (rsi !== null) {
+          if (strategyId === 'rsi_momentum') {
+            if (rsi > 55 && rsi < 72 && curr.close > curr.open) {
+              action = 'call';
+              reason = `زخم RSI صاعد (${rsi.toFixed(1)})`;
+            } else if (rsi < 45 && rsi > 28 && curr.close < curr.open) {
+              action = 'put';
+              reason = `زخم RSI هابط (${rsi.toFixed(1)})`;
+            }
+          } else {
+            if (rsi <= 32 && curr.close > curr.open) {
+              action = 'call';
+              reason = `تشبع بيع RSI (${rsi.toFixed(1)}) مع ارتداد شمعة`;
+            } else if (rsi >= 68 && curr.close < curr.open) {
+              action = 'put';
+              reason = `تشبع شراء RSI (${rsi.toFixed(1)}) مع هبوط شمعة`;
+            }
+          }
+        }
+      } else if (strategyId === 'bollinger_bands' || strategyId === 'bollinger_bounce') {
         const bb = calcBollinger(closes, 20, 2);
-        if (curr.low <= bb.lower && curr.close > curr.open) {
-          action = 'call';
-          reason = 'ملامسة الحد السفلي لبولينجر مع إغلاق صاعد';
-        } else if (curr.high >= bb.upper && curr.close < curr.open) {
-          action = 'put';
-          reason = 'ملامسة الحد العلوي لبولينجر مع إغلاق هابط';
+        if (bb) {
+          if (curr.low <= bb.lower && curr.close > curr.open) {
+            action = 'call';
+            reason = 'ملامسة الحد السفلي لبولينجر مع إغلاق صاعد';
+          } else if (curr.high >= bb.upper && curr.close < curr.open) {
+            action = 'put';
+            reason = 'ملامسة الحد العلوي لبولينجر مع إغلاق هابط';
+          }
         }
-      } else if (strategyId === 'breakout') {
+      } else if (strategyId === 'breakout' || strategyId === 'darvas_box') {
         const window = slice.slice(-15, -1);
         const hh = Math.max(...window.map((c) => c.high));
         const ll = Math.min(...window.map((c) => c.low));
-        if (curr.close > hh) {
+        if (curr.close > hh && curr.close > curr.open) {
           action = 'call';
           reason = 'اختراق قمة 15 شمعة للأعلى مع زخم';
-        } else if (curr.close < ll) {
+        } else if (curr.close < ll && curr.close < curr.open) {
           action = 'put';
           reason = 'كسر قاع 15 شمعة للأسفل مع عزم';
         }
-      } else if (strategyId === 'smc') {
-        const prev = slice[slice.length - 2];
-        const isBullBOS = curr.close > prev.high && curr.close > curr.open;
-        const isBearBOS = curr.close < prev.low && curr.close < curr.open;
+      } else if (strategyId === 'smc' || strategyId === 'market_structure' || strategyId === 'support_resistance') {
+        const lookback = slice.slice(-16, -1);
+        const swingHigh = Math.max(...lookback.map((c) => c.high));
+        const swingLow = Math.min(...lookback.map((c) => c.low));
+        const isBullBOS = curr.close > swingHigh && prev.close <= swingHigh && curr.close > curr.open;
+        const isBearBOS = curr.close < swingLow && prev.close >= swingLow && curr.close < curr.open;
         if (isBullBOS) {
           action = 'call';
-          reason = 'كسر هيكل صاعد (BOS) مع زخم مؤسسي';
+          reason = 'كسر هيكل وقمة تأرجح صاعد (BOS)';
         } else if (isBearBOS) {
           action = 'put';
-          reason = 'كسر هيكل هابط (CHoCH) مع بيع مؤسسي';
+          reason = 'كسر هيكل وقاع تأرجح هابط (BOS/CHoCH)';
         }
       } else {
-        // Price action momentum default
-        const prev = slice[slice.length - 2];
-        if (curr.close > curr.open && curr.close > prev.close) {
+        const range = Math.max(curr.high - curr.low, 1e-8);
+        const lowerWick = Math.min(curr.open, curr.close) - curr.low;
+        const upperWick = curr.high - Math.max(curr.open, curr.close);
+        if (lowerWick / range >= 0.5 && curr.close > curr.open) {
           action = 'call';
-          reason = 'شمعة برايس أكشن ابتلاعية صاعدة';
-        } else if (curr.close < curr.open && curr.close < prev.close) {
+          reason = 'رفض ذيل سفلي وبرايس أكشن صاعد';
+        } else if (upperWick / range >= 0.5 && curr.close < curr.open) {
           action = 'put';
-          reason = 'شمعة برايس أكشن ابتلاعية هابطة';
+          reason = 'رفض ذيل علوي وبرايس أكشن هابط';
         }
       }
 
@@ -434,18 +517,96 @@ export const StrategyScoreTable: React.FC<StrategyScoreTableProps> = ({
     };
   };
 
-  function calcEma(values: number[], period: number): number {
-    if (values.length === 0) return 0;
+  function calcEmaSeries(values: number[], period: number): number[] {
+    if (values.length < period || period < 1) return [];
     const k = 2 / (period + 1);
-    let ema = values[0];
-    for (let j = 1; j < values.length; j++) {
+    let sum = 0;
+    for (let j = 0; j < period; j++) sum += values[j];
+    let ema = sum / period;
+    const series = [ema];
+    for (let j = period; j < values.length; j++) {
       ema = values[j] * k + ema * (1 - k);
+      series.push(ema);
     }
-    return ema;
+    return series;
   }
 
-  function calcRsi(values: number[], period: number): number {
-    if (values.length <= period) return 50;
+  function calcEma(values: number[], period: number): number | null {
+    const s = calcEmaSeries(values, period);
+    return s.length > 0 ? s[s.length - 1] : null;
+  }
+
+  function calcMacd(values: number[], fast = 12, slow = 26, sig = 9) {
+    if (values.length < slow + sig) return null;
+    const fastS = calcEmaSeries(values, fast);
+    const slowS = calcEmaSeries(values, slow);
+    const offset = slow - fast;
+    const macdLine = slowS.map((sv, idx) => fastS[idx + offset] - sv);
+    const sigS = calcEmaSeries(macdLine, sig);
+    if (sigS.length === 0) return null;
+    const macd = macdLine[macdLine.length - 1];
+    const signal = sigS[sigS.length - 1];
+    return { macd, signal, histogram: macd - signal };
+  }
+
+  function calcStochastic(candlesSlice: Candle[], kPeriod = 14, smoothK = 3, dPeriod = 3) {
+    if (candlesSlice.length < kPeriod + smoothK + dPeriod) return null;
+    const rawKs: number[] = [];
+    for (let idx = kPeriod - 1; idx < candlesSlice.length; idx++) {
+      const win = candlesSlice.slice(idx - kPeriod + 1, idx + 1);
+      const hh = Math.max(...win.map((c) => c.high));
+      const ll = Math.min(...win.map((c) => c.low));
+      const den = hh - ll;
+      rawKs.push(den === 0 ? 50 : ((candlesSlice[idx].close - ll) / den) * 100);
+    }
+    const smoothedK: number[] = [];
+    for (let idx = smoothK - 1; idx < rawKs.length; idx++) {
+      const sub = rawKs.slice(idx - smoothK + 1, idx + 1);
+      smoothedK.push(sub.reduce((a, b) => a + b, 0) / smoothK);
+    }
+    if (smoothedK.length < dPeriod) return null;
+    const dWin = smoothedK.slice(-dPeriod);
+    return {
+      k: smoothedK[smoothedK.length - 1],
+      d: dWin.reduce((a, b) => a + b, 0) / dPeriod,
+    };
+  }
+
+  function calcSuperTrend(candlesSlice: Candle[], period = 10, multiplier = 3) {
+    if (candlesSlice.length < period + 2) return null;
+    const trs: number[] = [];
+    for (let idx = 1; idx < candlesSlice.length; idx++) {
+      const c = candlesSlice[idx];
+      const p = candlesSlice[idx - 1];
+      trs.push(Math.max(c.high - c.low, Math.abs(c.high - p.close), Math.abs(c.low - p.close)));
+    }
+    let atr = trs.slice(0, period).reduce((a, b) => a + b, 0) / period;
+    const atrs: number[] = new Array(candlesSlice.length).fill(0);
+    atrs[period] = atr;
+    for (let idx = period; idx < trs.length; idx++) {
+      atr = (atr * (period - 1) + trs[idx]) / period;
+      atrs[idx + 1] = atr;
+    }
+    let trend: 'BULLISH' | 'BEARISH' = 'BULLISH';
+    let prevTrend: 'BULLISH' | 'BEARISH' = trend;
+    let upperBand = 0;
+    let lowerBand = 0;
+    for (let idx = period; idx < candlesSlice.length; idx++) {
+      const hl2 = (candlesSlice[idx].high + candlesSlice[idx].low) / 2;
+      const bu = hl2 + multiplier * atrs[idx];
+      const bl = hl2 - multiplier * atrs[idx];
+      const prevC = candlesSlice[idx - 1].close;
+      upperBand = idx === period ? bu : bu < upperBand || prevC > upperBand ? bu : upperBand;
+      lowerBand = idx === period ? bl : bl > lowerBand || prevC < lowerBand ? bl : lowerBand;
+      prevTrend = trend;
+      if (candlesSlice[idx].close > upperBand) trend = 'BULLISH';
+      else if (candlesSlice[idx].close < lowerBand) trend = 'BEARISH';
+    }
+    return { trend, flipped: trend !== prevTrend };
+  }
+
+  function calcRsi(values: number[], period: number): number | null {
+    if (values.length <= period) return null;
     let gains = 0;
     let losses = 0;
     for (let j = 1; j <= period; j++) {
@@ -471,6 +632,7 @@ export const StrategyScoreTable: React.FC<StrategyScoreTableProps> = ({
   }
 
   function calcBollinger(values: number[], period: number, multiplier: number) {
+    if (values.length < period) return null;
     const slice = values.slice(-period);
     const mean = slice.reduce((a, b) => a + b, 0) / slice.length;
     const variance = slice.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / slice.length;
@@ -492,7 +654,7 @@ export const StrategyScoreTable: React.FC<StrategyScoreTableProps> = ({
           </div>
           <div>
             <h3 className="text-xs sm:text-sm font-bold text-slate-50 flex items-center gap-2">
-              <span>{isRTL ? 'مصفوفة نقاط الاستراتيجيات الـ 21' : '21 Strategy Confluence Matrix'}</span>
+              <span>{isRTL ? 'مصفوفة نقاط الاستراتيجيات الـ 26' : '26 Strategy Confluence Matrix'}</span>
               {isOverlayActive && (
                 <span className="px-2 py-0.5 rounded-md text-[9px] font-mono font-bold bg-amber-500/15 text-amber-300 border border-amber-500/35">
                   OVERLAY ON
@@ -940,7 +1102,7 @@ export const StrategyScoreTable: React.FC<StrategyScoreTableProps> = ({
         )}
       </div>
 
-      {/* 21 Strategy Grid with 1-Click Backtest Overlay Trigger */}
+      {/* 26 Strategy Grid with 1-Click Backtest Overlay Trigger */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-[380px] overflow-y-auto pr-1">
         {strategyList.length === 0 ? (
           <div className="col-span-full py-8 text-center text-xs text-slate-500">

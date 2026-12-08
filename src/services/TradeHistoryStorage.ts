@@ -44,40 +44,213 @@ function notify(trades: DetailedTradeRecord[]): void {
   });
 }
 
+function sanitizeIdSegment(raw: unknown, fallbackPrefix = 'deal'): string {
+  const cleaned = String(raw ?? '')
+    .replace(/[/\\\x00-\x1f\x7f]/g, '_')
+    .trim()
+    .slice(0, 90);
+  return cleaned.length > 0 ? cleaned : `${fallbackPrefix}_${Date.now()}`;
+}
+
+function toFiniteNumber(val: unknown): number | undefined {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : undefined;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return undefined;
+    const cleaned = trimmed.endsWith('%') ? trimmed.slice(0, -1).trim() : trimmed;
+    const parsed = Number(cleaned);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function toEpochSeconds(val: unknown, fallbackSec?: number): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+    return val > 1e11 ? Math.floor(val / 1000) : Math.floor(val);
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (trimmed) {
+      const asNum = Number(trimmed);
+      if (Number.isFinite(asNum) && asNum > 0) {
+        return asNum > 1e11 ? Math.floor(asNum / 1000) : Math.floor(asNum);
+      }
+      const normalizedIso =
+        trimmed.includes('T') || trimmed.endsWith('Z')
+          ? trimmed
+          : `${trimmed.replace(' ', 'T')}Z`;
+      const parsedMs = Date.parse(normalizedIso);
+      if (Number.isFinite(parsedMs) && parsedMs > 0) {
+        return Math.floor(parsedMs / 1000);
+      }
+    }
+  }
+  return fallbackSec;
+}
+
+function normalizeTradeResult(
+  rawResult: unknown,
+  rawStatus: unknown,
+  profit?: number
+): DetailedTradeRecord['result'] {
+  const candidates = [rawResult, rawStatus];
+  for (const cand of candidates) {
+    const token = String(cand ?? '')
+      .trim()
+      .toUpperCase();
+    if (!token) continue;
+    if (token === 'WIN' || token === 'WON') return 'WIN';
+    if (token === 'LOSS' || token === 'LOST' || token === 'LOSE') return 'LOSS';
+    if (token === 'DRAW' || token === 'REFUND' || token === 'TIE' || token === 'EVEN') return 'DRAW';
+    if (token === 'CANCELLED' || token === 'CANCELED' || token === 'FAILED' || token === 'REJECTED' || token === 'ERROR') {
+      return 'CANCELLED';
+    }
+    if (
+      token === 'PENDING' ||
+      token === 'OPEN' ||
+      token === 'OPENED' ||
+      token === 'ACTIVE' ||
+      token === 'RUNNING' ||
+      token === 'EXPIRING' ||
+      token === 'SETTLING' ||
+      token === 'SUBMITTED' ||
+      token === 'ACCEPTED' ||
+      token === 'CREATED' ||
+      token === 'EXECUTED'
+    ) {
+      return 'PENDING';
+    }
+    if (token === 'COMPLETED' || token === 'CLOSED') {
+      if (typeof profit === 'number' && Number.isFinite(profit)) {
+        return profit > 0 ? 'WIN' : profit < 0 ? 'LOSS' : 'DRAW';
+      }
+      return 'DRAW';
+    }
+  }
+  return 'PENDING';
+}
+
 function formatTradeRecord(deal: any): DetailedTradeRecord {
-  const dealId = String(deal.id || deal.ticketId || `deal_${Date.now()}`);
-  const openTimestamp = Number(deal.openTime || deal.openTimestamp || Math.floor(Date.now() / 1000));
-  const closeTimestamp = deal.closeTime || deal.closeTimestamp ? Number(deal.closeTime || deal.closeTimestamp) : undefined;
-  const duration = deal.durationSec || (closeTimestamp ? Math.max(1, closeTimestamp - openTimestamp) : Number(deal.timeframe) || 60);
+  const dealId = sanitizeIdSegment(deal?.id || deal?.ticketId || deal?.ticket || deal?.orderId, 'deal');
+  const ticketId = sanitizeIdSegment(deal?.ticketId || deal?.ticket || deal?.id || dealId, 'deal');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const openTimestamp = toEpochSeconds(deal?.openTime ?? deal?.openTimestamp, nowSec) ?? nowSec;
+  const closeTimestamp = toEpochSeconds(deal?.closeTime ?? deal?.closeTimestamp);
+
+  const rawTimeframe = toFiniteNumber(deal?.timeframe);
+  let safeTimeframe = 60;
+  if (rawTimeframe !== undefined && rawTimeframe > 0) {
+    const inSec = rawTimeframe > 86400 ? Math.round(rawTimeframe / 1000) : Math.round(rawTimeframe);
+    safeTimeframe = Math.min(86400, Math.max(1, inSec || 60));
+  }
+
+  const rawDuration = toFiniteNumber(deal?.durationSec);
+  const duration =
+    rawDuration !== undefined && rawDuration > 0
+      ? Math.round(rawDuration)
+      : closeTimestamp !== undefined
+      ? Math.max(1, closeTimestamp - openTimestamp)
+      : safeTimeframe;
+
+  const rawAmount = toFiniteNumber(deal?.amount);
+  const safeAmount =
+    rawAmount !== undefined && rawAmount > 0
+      ? Math.min(100000, Math.max(0.01, Math.round(rawAmount * 100) / 100))
+      : 1;
+
+  const rawProfit = toFiniteNumber(deal?.profit);
+  const rawOpenPrice = toFiniteNumber(deal?.openPrice ?? deal?.entryPrice) ?? 0;
+  const rawEntryPrice = toFiniteNumber(deal?.entryPrice ?? deal?.openPrice) ?? rawOpenPrice;
+  const rawClosePrice = toFiniteNumber(deal?.closePrice ?? deal?.exitPrice);
+  const rawExitPrice = toFiniteNumber(deal?.exitPrice ?? deal?.closePrice);
+  const rawPayout = toFiniteNumber(deal?.payout ?? deal?.percentProfit) ?? 88;
+  const rawConfluence = toFiniteNumber(deal?.confluenceScore) ?? 85;
+
+  const strategyNameRaw = String(deal?.strategyName || 'توافق الاستراتيجيات (Confluence Matrix)').trim();
+  const strategyName = (strategyNameRaw || 'توافق الاستراتيجيات (Confluence Matrix)').slice(0, 200);
+  const assetRaw = String(deal?.asset || 'EURUSD_otc').trim();
+  const asset = (assetRaw || 'EURUSD_otc').slice(0, 64);
+
+  const rawReasons = Array.isArray(deal?.reasons)
+    ? deal.reasons
+        .filter((r: unknown) => r !== null && r !== undefined && String(r).trim().length > 0)
+        .slice(0, 20)
+        .map((r: unknown) => String(r).trim().slice(0, 250))
+    : [
+        `إشارة مؤكدة من استراتيجية ${strategyName}`.slice(0, 250),
+        `فريم التحليل: ${safeTimeframe} ثانية`,
+      ];
+
+  const normalizedResult = normalizeTradeResult(deal?.result, deal?.status, rawProfit);
+  const rawAction = String(deal?.action || deal?.command || 'call').trim().toLowerCase();
+  const safeAction: 'call' | 'put' = rawAction === 'put' || rawAction === 'sell' || rawAction === 'down' ? 'put' : 'call';
 
   return {
     id: dealId,
-    ticketId: String(deal.ticketId || deal.id || dealId),
-    asset: deal.asset || 'EURUSD_otc',
+    ticketId,
+    asset,
     accountMode:
-      deal.isDemo === 1 || deal.isDemo === true || deal.accountMode === 'DEMO' || deal.simulationOnly
+      deal?.isDemo === 1 || deal?.isDemo === true || deal?.accountMode === 'DEMO' || deal?.simulationOnly
         ? 'DEMO'
         : 'REAL',
-    timeframe: Number(deal.timeframe) || 60,
-    strategyName: deal.strategyName || 'توافق الاستراتيجيات (Confluence Matrix)',
-    action: String(deal.action || deal.command || 'call').toLowerCase() === 'put' ? 'put' : 'call',
-    amount: Number(deal.amount) || 1,
+    timeframe: safeTimeframe,
+    strategyName,
+    action: safeAction,
+    amount: safeAmount,
     openTime: openTimestamp,
     closeTime: closeTimestamp,
-    openPrice: Number(deal.openPrice ?? deal.entryPrice ?? 0),
-    entryPrice: Number(deal.entryPrice ?? deal.openPrice ?? 0),
-    closePrice: deal.closePrice !== undefined ? Number(deal.closePrice) : deal.exitPrice !== undefined ? Number(deal.exitPrice) : undefined,
-    exitPrice: deal.exitPrice !== undefined ? Number(deal.exitPrice) : deal.closePrice !== undefined ? Number(deal.closePrice) : undefined,
-    profit: deal.profit !== undefined ? Number(deal.profit) : undefined,
-    payout: deal.payout || deal.percentProfit || 88,
-    result: deal.result || deal.status || 'PENDING',
+    openPrice: rawOpenPrice,
+    entryPrice: rawEntryPrice,
+    closePrice: rawClosePrice,
+    exitPrice: rawExitPrice,
+    profit: rawProfit,
+    payout: rawPayout,
+    result: normalizedResult,
     durationSec: duration,
-    reasons: Array.isArray(deal.reasons) ? deal.reasons : [
-      `إشارة مؤكدة من استراتيجية ${deal.strategyName || 'توافق الاستراتيجيات'}`,
-      `فريم التحليل: ${deal.timeframe || 60} ثانية`,
-    ],
-    confluenceScore: deal.confluenceScore || 85,
+    reasons: rawReasons,
+    confluenceScore: rawConfluence,
   };
+}
+
+export function buildFirestoreUserTradePayload(rec: DetailedTradeRecord, firebaseUid: string): Record<string, any> {
+  const sanitized = formatTradeRecord(rec);
+  const payload: Record<string, any> = {
+    id: sanitized.id,
+    ticketId: sanitized.ticketId,
+    userId: firebaseUid,
+    asset: sanitized.asset,
+    accountMode: sanitized.accountMode,
+    timeframe: sanitized.timeframe,
+    strategyName: sanitized.strategyName,
+    action: sanitized.action,
+    amount: sanitized.amount,
+    openTime: sanitized.openTime,
+    openPrice: sanitized.openPrice,
+    entryPrice: sanitized.entryPrice,
+    payout: sanitized.payout,
+    result: sanitized.result,
+    durationSec: sanitized.durationSec,
+    reasons: Array.isArray(sanitized.reasons) ? sanitized.reasons.slice(0, 20) : [],
+    confluenceScore: sanitized.confluenceScore,
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (typeof sanitized.closeTime === 'number' && Number.isFinite(sanitized.closeTime)) {
+    payload.closeTime = sanitized.closeTime;
+  }
+  if (typeof sanitized.closePrice === 'number' && Number.isFinite(sanitized.closePrice)) {
+    payload.closePrice = sanitized.closePrice;
+  }
+  if (typeof sanitized.exitPrice === 'number' && Number.isFinite(sanitized.exitPrice)) {
+    payload.exitPrice = sanitized.exitPrice;
+  }
+  if (typeof sanitized.profit === 'number' && Number.isFinite(sanitized.profit)) {
+    payload.profit = sanitized.profit;
+  }
+
+  return payload;
 }
 
 export interface AuditedPerformanceStats {
@@ -102,10 +275,10 @@ export function calculatePerformanceStats(trades: DetailedTradeRecord[]): Audite
   let pendingCount = 0;
 
   for (const t of trades) {
-    const isWon = t.result === 'WIN' || (t as any).status === 'WON';
-    const isLost = t.result === 'LOSS' || (t as any).status === 'LOST';
-    const isDraw = t.result === 'DRAW' || (t as any).status === 'DRAW';
-    const isPending = !isWon && !isLost && !isDraw;
+    const normalized = normalizeTradeResult(t.result, (t as any).status, t.profit);
+    const isWon = normalized === 'WIN';
+    const isLost = normalized === 'LOSS';
+    const isDraw = normalized === 'DRAW';
 
     if (isWon) wonCount++;
     else if (isLost) lostCount++;
@@ -189,8 +362,32 @@ export const tradeHistoryStorage = {
       if (!deal) continue;
       const record = formatTradeRecord(deal);
       const existing = map.get(record.id);
-      map.set(record.id, existing ? { ...existing, ...record } : record);
-      newRecords.push(record);
+      const mergedRec: DetailedTradeRecord = existing
+        ? {
+            ...existing,
+            ...record,
+            strategyName:
+              deal?.strategyName && String(deal.strategyName).trim()
+                ? record.strategyName
+                : existing.strategyName || record.strategyName,
+            reasons:
+              Array.isArray(deal?.reasons) && deal.reasons.length > 0
+                ? record.reasons
+                : existing.reasons && existing.reasons.length > 0
+                ? existing.reasons
+                : record.reasons,
+            timeframe:
+              deal?.timeframe && Number(deal.timeframe) > 0
+                ? record.timeframe
+                : existing.timeframe || record.timeframe,
+            confluenceScore:
+              typeof deal?.confluenceScore === 'number' && deal.confluenceScore > 0
+                ? record.confluenceScore
+                : existing.confluenceScore ?? record.confluenceScore,
+          }
+        : record;
+      map.set(record.id, mergedRec);
+      newRecords.push(mergedRec);
     }
 
     const merged = Array.from(map.values())
@@ -200,29 +397,18 @@ export const tradeHistoryStorage = {
     saveLocalTrades(merged);
 
     // Sync recent records asynchronously in background without UI blocking
-    if (firebaseUid && db) {
+    if (firebaseUid && db && auth.currentUser && auth.currentUser.uid === firebaseUid) {
       const firestoreInstance = db;
+      const verifiedUid = auth.currentUser.uid;
       setTimeout(async () => {
+        if (!auth.currentUser || auth.currentUser.uid !== verifiedUid) return;
         const sliceToSync = newRecords.slice(0, 5);
         for (const rec of sliceToSync) {
-          const docId = `${firebaseUid}_${rec.id}`;
+          const docId = `${verifiedUid}_${rec.id}`;
           try {
             const userTradeRef = doc(firestoreInstance, 'userTrades', docId);
-            const sanitized: Record<string, any> = {};
-            for (const [k, v] of Object.entries(rec)) {
-              if (v !== undefined) {
-                sanitized[k] = v;
-              }
-            }
-            await setDoc(
-              userTradeRef,
-              {
-                ...sanitized,
-                userId: firebaseUid,
-                updatedAt: new Date().toISOString(),
-              },
-              { merge: true }
-            );
+            const payload = buildFirestoreUserTradePayload(rec, verifiedUid);
+            await setDoc(userTradeRef, payload);
           } catch (err) {
             try {
               handleFirestoreError(err, OperationType.WRITE, `userTrades/${docId}`);
@@ -244,7 +430,9 @@ export const tradeHistoryStorage = {
   },
 
   async loadFromFirestore(firebaseUid: string): Promise<DetailedTradeRecord[]> {
-    if (!firebaseUid || !db) return loadLocalTrades();
+    if (!firebaseUid || !db || !auth.currentUser || auth.currentUser.uid !== firebaseUid) {
+      return loadLocalTrades();
+    }
     if (activeUserId !== firebaseUid) {
       this.setActiveUser(firebaseUid);
     }
@@ -259,7 +447,7 @@ export const tradeHistoryStorage = {
       snap.forEach((d) => {
         const data = d.data() as any;
         if (data.userId === firebaseUid) {
-          remoteTrades.push(data as DetailedTradeRecord);
+          remoteTrades.push(formatTradeRecord(data));
         }
       });
 
@@ -276,7 +464,7 @@ export const tradeHistoryStorage = {
   async clearTrades(firebaseUid?: string | null): Promise<void> {
     saveLocalTrades([]);
     const uid = auth.currentUser?.uid || firebaseUid;
-    if (!uid || !db || !auth.currentUser) return;
+    if (!uid || !db || !auth.currentUser || auth.currentUser.uid !== uid) return;
     try {
       const q = query(
         collection(db, 'userTrades'),

@@ -16,7 +16,7 @@ export class SbaaPatternDetector {
   /**
    * Scans a series of closed candles and extracts all recognized SBAA technical patterns.
    */
-  public static detectPatterns(candles: Candle[], rsiValues?: number[]): PatternDetectionResult {
+  public static detectPatterns(candles: Candle[]): PatternDetectionResult {
     const emptyResult: PatternDetectionResult = {
       patterns: [],
       primaryPattern: null,
@@ -474,8 +474,14 @@ export class SbaaPatternDetector {
     // -------------------------------------------------------------
     // 12. BOLLINGER BANDS SQUEEZE & BREAKOUT (Section 4)
     // -------------------------------------------------------------
-    const bb = calculateBollingerBands(candles.map((c) => c.close), 20, 2);
-    if (bb && bb.bandwidth <= 0.008) {
+    const closes = candles.map((c) => c.close);
+    const bb = calculateBollingerBands(closes, 20, 2);
+    const prevBb = closes.length >= 21 ? calculateBollingerBands(closes.slice(0, -1), 20, 2) : null;
+    const atrRatio = c0.close > 0 ? atr / c0.close : 0;
+    const dynamicSqueezeCeiling = Math.min(0.008, Math.max(0.0008, atrRatio * 3.5));
+    const hasPriorContraction = prevBb !== null && prevBb.bandwidth <= dynamicSqueezeCeiling;
+    const isExpandingOut = bb !== null && prevBb !== null && bb.bandwidth > prevBb.bandwidth;
+    if (bb && hasPriorContraction && isExpandingOut) {
       if (c0.close > bb.upper && isBullish0) {
         add(
           'BOLLINGER_SQUEEZE_BUY',
@@ -502,7 +508,6 @@ export class SbaaPatternDetector {
     // -------------------------------------------------------------
     // 13. PULLBACK CONTINUATION (EMA 20 / EMA 50) - Section 4
     // -------------------------------------------------------------
-    const closes = candles.map((c) => c.close);
     const ema20 = calculateEMA(closes, 20);
     const ema50 = calculateEMA(closes, 50);
 

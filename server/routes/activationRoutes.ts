@@ -6,9 +6,11 @@ import {
   resolveAuthenticatedUser,
   verifyFirebaseIdToken,
 } from '../utils/authVerifier';
-import { encryptSecret, extractSsdMetadata, maskSecret, maskUid } from '../utils/cryptoVault';
-import type { UserWorkspaceService } from '../services/UserWorkspaceService';
 import { workspaceManager } from '../services/UserWorkspaceManager';
+import {
+  CROSS_USER_FORBIDDEN_MESSAGE,
+  userSsdConnectionService,
+} from '../services/UserSsdConnectionService';
 
 export async function handleSubscriptionStatus(req: Request, res: Response): Promise<void> {
   try {
@@ -108,7 +110,7 @@ export async function handleSubscriptionStatus(req: Request, res: Response): Pro
   }
 }
 
-export function createActivationRouter(getWorkspaces?: () => UserWorkspaceService | null): Router {
+export function createActivationRouter(): Router {
   const router = Router();
   const activationManager = ActivationManager.getInstance();
 
@@ -117,7 +119,11 @@ export function createActivationRouter(getWorkspaces?: () => UserWorkspaceServic
   // POST /api/auth/google-session - Step 1: Verify Google account & check existing license
   router.post('/google-session', async (req: Request, res: Response) => {
     try {
-      const { idToken, deviceFingerprint, sessionToken, deviceToken } = req.body || {};
+      const { idToken: bodyToken, deviceFingerprint, sessionToken, deviceToken } = req.body || {};
+      const idToken =
+        (typeof bodyToken === 'string' && bodyToken.trim()) ||
+        (req.headers['x-firebase-id-token'] as string) ||
+        undefined;
       const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || '127.0.0.1';
       const userAgent = req.headers['user-agent'] || '';
 
@@ -137,6 +143,7 @@ export function createActivationRouter(getWorkspaces?: () => UserWorkspaceServic
           success: false,
           hasActiveLicense: false,
           state: 'UNAUTHENTICATED',
+          errorCode: 'AUTH_ERROR',
           error: verified.error || 'يرجى تسجيل الدخول بحساب Google أولاً.',
         });
       }
@@ -157,14 +164,22 @@ export function createActivationRouter(getWorkspaces?: () => UserWorkspaceServic
       res.json(result);
     } catch (err: any) {
       console.error('[AUTH API] Google session sync error:', err);
-      res.status(500).json({ success: false, error: err.message || 'Internal authentication error' });
+      res.status(500).json({
+        success: false,
+        errorCode: 'SERVER_ERROR',
+        error: err.message || 'Internal authentication error',
+      });
     }
   });
 
   // POST /api/auth/activate - Step 2: Activate a license code for a verified Google user
   router.post('/activate', async (req: Request, res: Response) => {
     try {
-      const { code, rawCode, idToken, deviceFingerprint } = req.body || {};
+      const { code, rawCode, idToken: bodyToken, deviceFingerprint } = req.body || {};
+      const idToken =
+        (typeof bodyToken === 'string' && bodyToken.trim()) ||
+        (req.headers['x-firebase-id-token'] as string) ||
+        undefined;
       const targetCode = code || rawCode;
       const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || '127.0.0.1';
       const userAgent = req.headers['user-agent'] || '';
@@ -183,7 +198,7 @@ export function createActivationRouter(getWorkspaces?: () => UserWorkspaceServic
         return res.status(401).json({
           success: false,
           error: verified.error || 'يرجى تسجيل الدخول بحساب Google أولاً قبل إدخال كود التفعيل.',
-          errorCode: 'GOOGLE_AUTH_REQUIRED',
+          errorCode: 'AUTH_ERROR',
         });
       }
 
@@ -205,12 +220,28 @@ export function createActivationRouter(getWorkspaces?: () => UserWorkspaceServic
           res.setHeader('Retry-After', String(retrySec));
           return res.status(429).json(result);
         }
+        if (result.errorCode === 'AUTH_ERROR') {
+          return res.status(401).json(result);
+        }
+        if (result.errorCode === 'CODE_NOT_FOUND') {
+          return res.status(404).json(result);
+        }
+        if (result.errorCode === 'CODE_ALREADY_USED') {
+          return res.status(409).json(result);
+        }
+        if (result.errorCode === 'DATABASE_ERROR' || result.errorCode === 'SERVER_ERROR') {
+          return res.status(500).json(result);
+        }
         return res.status(400).json(result);
       }
       res.json(result);
     } catch (err: any) {
       console.error('[AUTH API] Activation error:', err);
-      res.status(500).json({ success: false, error: err.message || 'Internal activation error' });
+      res.status(500).json({
+        success: false,
+        errorCode: 'SERVER_ERROR',
+        error: err.message || 'Internal activation error',
+      });
     }
   });
 
@@ -225,7 +256,12 @@ export function createActivationRouter(getWorkspaces?: () => UserWorkspaceServic
         undefined;
 
       if (!token) {
-        return res.status(401).json({ valid: false, state: 'NEEDS_ACTIVATION', error: 'No session token provided' });
+        return res.status(401).json({
+          valid: false,
+          state: 'NEEDS_ACTIVATION',
+          errorCode: 'AUTH_ERROR',
+          error: 'No session token provided',
+        });
       }
 
       const result = await activationManager.validateUserSession(
@@ -237,7 +273,11 @@ export function createActivationRouter(getWorkspaces?: () => UserWorkspaceServic
       res.json(result);
     } catch (err: any) {
       console.error('[AUTH API] Verify error:', err);
-      res.status(500).json({ valid: false, error: err.message || 'Internal verification error' });
+      res.status(500).json({
+        valid: false,
+        errorCode: 'SERVER_ERROR',
+        error: err.message || 'Internal verification error',
+      });
     }
   });
 
@@ -275,10 +315,24 @@ export function createActivationRouter(getWorkspaces?: () => UserWorkspaceServic
           errorCode: auth.errorCode || 'AUTHENTICATION_REQUIRED',
         });
       }
+
+      const requestedTarget =
+        (req.query.userId as string) ||
+        (req.query.user_id as string) ||
+        (req.headers['x-target-user-id'] as string);
+      if (requestedTarget && String(requestedTarget).trim() !== auth.uid) {
+        return res.status(403).json({
+          success: false,
+          error: CROSS_USER_FORBIDDEN_MESSAGE,
+          errorCode: 'FORBIDDEN_CROSS_USER_ACCESS',
+        });
+      }
+
+      const conn = await userSsdConnectionService.getUserConnection(auth.uid, auth.firebaseIdToken);
       const creds = await dbService.getPublicCredentials(auth.uid);
-      res.json({ success: true, credentials: creds });
+      res.json({ success: true, credentials: creds, connection: conn });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
     }
   });
 
@@ -294,73 +348,67 @@ export function createActivationRouter(getWorkspaces?: () => UserWorkspaceServic
       }
 
       const uid = auth.uid;
-      const { session, sessionToken: bodySessionToken, accountUid, platform, endpoint } = req.body || {};
-      const existing = await dbService.getCredentials(uid);
+      const requestedTarget =
+        req.body?.userId ||
+        req.body?.user_id ||
+        req.body?.targetUserId ||
+        req.query?.userId ||
+        req.headers['x-target-user-id'];
+      if (requestedTarget && String(requestedTarget).trim() !== uid) {
+        return res.status(403).json({
+          success: false,
+          error: CROSS_USER_FORBIDDEN_MESSAGE,
+          errorCode: 'FORBIDDEN_CROSS_USER_ACCESS',
+        });
+      }
+
+      const { session, sessionToken: bodySessionToken, accountUid, endpoint, timeoutMs } = req.body || {};
       const rawToken =
-        typeof bodySessionToken === 'string' && bodySessionToken !== 'preserved'
+        typeof bodySessionToken === 'string'
           ? bodySessionToken.trim()
-          : typeof session === 'string' && session !== 'preserved'
+          : typeof session === 'string'
           ? session.trim()
           : '';
 
-      if (!rawToken && !existing) {
-        return res.status(400).json({ success: false, error: 'Platform session token is required' });
-      }
-
-      const workspaces = getWorkspaces?.() || null;
-      if (workspaces) {
-        const wsRes = await workspaces.connectSsd({
-          userId: uid,
-          rawSession: rawToken || 'preserved',
-          endpoint: typeof endpoint === 'string' ? endpoint : existing?.endpoint,
-          explicitUid: typeof accountUid === 'string' ? accountUid.trim() : undefined,
-        });
-        if (!wsRes.success) {
-          return res.status(400).json({
-            success: false,
-            error: wsRes.error,
-            errorCode: wsRes.errorCode,
-          });
-        }
-        const pub = await dbService.getPublicCredentials(uid);
-        return res.json({
-          success: true,
-          credentials: pub,
-          diagnostics: wsRes.diagnostics,
-          balance: wsRes.balance,
+      if (!rawToken) {
+        return res.status(400).json({
+          success: false,
+          error: 'يرجى ربط حساب SSD الخاص بك أولًا',
+          errorCode: 'SSD_NOT_LINKED',
         });
       }
 
-      const extracted = rawToken ? extractSsdMetadata(rawToken, accountUid) : null;
-      const cleanToken = extracted?.cleanSession || '';
-      const masked = cleanToken ? maskSecret(cleanToken) : (existing?.sessionTokenMasked || '****');
-      const encrypted = cleanToken ? encryptSecret(cleanToken) : existing?.sessionTokenEncrypted;
-      const resolvedUid =
-        (typeof accountUid === 'string' && accountUid.trim()) ||
-        extracted?.accountUid ||
-        existing?.accountUid ||
-        '';
-
-      const now = new Date().toISOString();
-      const record = {
-        id: existing?.id || `cred_${uid}`,
+      const wsRes = await userSsdConnectionService.connectUserSsd({
         userId: uid,
-        platform: platform || existing?.platform || 'pocket_option',
-        sessionTokenMasked: masked,
-        sessionTokenEncrypted: encrypted,
-        hasToken: Boolean(encrypted || (masked && masked !== '****')),
-        endpoint: typeof endpoint === 'string' && endpoint.trim() ? endpoint.trim() : existing?.endpoint,
-        accountUid: maskUid(resolvedUid) || existing?.accountUid || '****',
-        isDemo: true, // Isolated Demo Simulation Account Only
-        status: 'CONNECTED' as const,
-        createdAt: existing?.createdAt || now,
-        updatedAt: now,
-      };
+        userEmail: auth.email,
+        sessionToken: rawToken,
+        endpoint: typeof endpoint === 'string' ? endpoint : undefined,
+        uid: typeof accountUid === 'string' || typeof accountUid === 'number' ? accountUid : undefined,
+        timeoutMs: timeoutMs ? Number(timeoutMs) : undefined,
+        firebaseIdToken: auth.firebaseIdToken,
+      });
 
-      await dbService.saveCredentials(record);
-      res.json({ success: true, credentials: dbService.toPublicCredentialRecord(record) });
+      const pub = await dbService.getPublicCredentials(uid);
+      if (!wsRes.success) {
+        return res.status(400).json({
+          success: false,
+          error: wsRes.error,
+          errorCode: wsRes.errorCode,
+          credentials: pub,
+          connection: wsRes.connection,
+          diagnostics: wsRes.diagnostics,
+        });
+      }
+
+      return res.json({
+        success: true,
+        credentials: pub,
+        connection: wsRes.connection,
+        diagnostics: wsRes.diagnostics,
+        balance: wsRes.balance,
+      });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
     }
   });
 
@@ -374,15 +422,24 @@ export function createActivationRouter(getWorkspaces?: () => UserWorkspaceServic
           errorCode: auth.errorCode || 'AUTHENTICATION_REQUIRED',
         });
       }
-      const workspaces = getWorkspaces?.() || null;
-      if (workspaces) {
-        await workspaces.disconnect(auth.uid, true);
-      } else {
-        await dbService.deleteCredentials(auth.uid);
+      const requestedTarget =
+        (req.query.userId as string) ||
+        (req.body?.userId as string) ||
+        (req.headers['x-target-user-id'] as string);
+      if (requestedTarget && String(requestedTarget).trim() !== auth.uid) {
+        return res.status(403).json({
+          success: false,
+          error: CROSS_USER_FORBIDDEN_MESSAGE,
+          errorCode: 'FORBIDDEN_CROSS_USER_ACCESS',
+        });
       }
+      await userSsdConnectionService.disconnectUserSsd(auth.uid, {
+        deleteRecord: true,
+        firebaseIdToken: auth.firebaseIdToken,
+      });
       res.json({ success: true });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
     }
   });
 

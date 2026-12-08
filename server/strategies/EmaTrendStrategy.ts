@@ -50,15 +50,21 @@ export class EmaTrendStrategy {
       };
     }
 
-    const isFastAboveSlow = fast > slow;
-    const isPriceAboveFast = currentPrice > fast;
-    const isPriceBelowFast = currentPrice < fast;
+    const curr = candles[candles.length - 1];
+    const barRange = curr.high - curr.low;
+    const bodyRatio = barRange > 0 ? Math.abs(curr.close - curr.open) / barRange : 0;
+
+    const minEmaSpread = currentPrice * 0.00002;
+    const isFastAboveSlow = fast - slow > minEmaSpread;
+    const isFastBelowSlow = slow - fast > minEmaSpread;
+    const isPriceAboveFast = currentPrice > fast && curr.close > curr.open && bodyRatio >= 0.25;
+    const isPriceBelowFast = currentPrice < fast && curr.close < curr.open && bodyRatio >= 0.25;
     const isPriceAboveFilter = filterSMA !== null ? currentPrice > filterSMA : true;
     const isPriceBelowFilter = filterSMA !== null ? currentPrice < filterSMA : true;
 
     const bullishConditions = [
       {
-        name: `Price (${currentPrice.toFixed(5)}) > EMA ${config.fastPeriod} (${fast.toFixed(5)})`,
+        name: `Bullish Price (${currentPrice.toFixed(5)}) > EMA ${config.fastPeriod} (${fast.toFixed(5)})`,
         satisfied: isPriceAboveFast,
         weight: 35,
         isMandatory: true,
@@ -79,14 +85,14 @@ export class EmaTrendStrategy {
 
     const bearishConditions = [
       {
-        name: `Price (${currentPrice.toFixed(5)}) < EMA ${config.fastPeriod} (${fast.toFixed(5)})`,
+        name: `Bearish Price (${currentPrice.toFixed(5)}) < EMA ${config.fastPeriod} (${fast.toFixed(5)})`,
         satisfied: isPriceBelowFast,
         weight: 35,
         isMandatory: true,
       },
       {
         name: `EMA ${config.fastPeriod} (${fast.toFixed(5)}) < EMA ${config.slowPeriod} (${slow.toFixed(5)})`,
-        satisfied: !isFastAboveSlow,
+        satisfied: isFastBelowSlow,
         weight: 35,
         isMandatory: true,
       },
@@ -105,7 +111,7 @@ export class EmaTrendStrategy {
 
     let bearishScore = 0;
     if (isPriceBelowFast) bearishScore += 35;
-    if (!isFastAboveSlow) bearishScore += 35;
+    if (isFastBelowSlow) bearishScore += 35;
     if (isPriceBelowFilter) bearishScore += 30;
 
     // Bullish Alignment
@@ -131,7 +137,7 @@ export class EmaTrendStrategy {
     }
 
     // Bearish Alignment
-    if (!isFastAboveSlow && isPriceBelowFast && isPriceBelowFilter) {
+    if (isFastBelowSlow && isPriceBelowFast && isPriceBelowFilter) {
       return {
         strategyId: 'ema_trend',
         strategyName: 'EMA Trend',

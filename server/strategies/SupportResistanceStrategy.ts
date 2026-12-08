@@ -46,18 +46,32 @@ export class SupportResistanceStrategy {
 
     const curr = candles[candles.length - 1];
     const prev = candles[candles.length - 2];
+    const barRange = Math.max(1e-8, curr.high - curr.low);
+    const body = Math.abs(curr.close - curr.open);
+    const lowerWick = Math.min(curr.open, curr.close) - curr.low;
+    const upperWick = curr.high - Math.max(curr.open, curr.close);
 
     const supportTouched = Boolean(
       nearestSupport && (isTestingSupport || (curr.low <= nearestSupport.price && curr.close > nearestSupport.price))
     );
-    const supportConfirmClose = curr.close > curr.open && curr.close > prev.close;
     const supportStrong = Boolean(nearestSupport && nearestSupport.strength >= 2);
+    const hasBullRejection = lowerWick >= body * 0.8 || body / barRange >= 0.45;
+    const supportConfirmClose =
+      curr.close > curr.open &&
+      curr.close > prev.close &&
+      body / barRange >= 0.3 &&
+      (supportStrong || hasBullRejection);
 
     const resistanceTouched = Boolean(
       nearestResistance && (isTestingResistance || (curr.high >= nearestResistance.price && curr.close < nearestResistance.price))
     );
-    const resistanceConfirmClose = curr.close < curr.open && curr.close < prev.close;
     const resistanceStrong = Boolean(nearestResistance && nearestResistance.strength >= 2);
+    const hasBearRejection = upperWick >= body * 0.8 || body / barRange >= 0.45;
+    const resistanceConfirmClose =
+      curr.close < curr.open &&
+      curr.close < prev.close &&
+      body / barRange >= 0.3 &&
+      (resistanceStrong || hasBearRejection);
 
     const bullishConditions: StrategyCondition[] = [
       {
@@ -108,7 +122,7 @@ export class SupportResistanceStrategy {
     const bullishScore = bullishConditions.reduce((acc, c) => acc + (c.satisfied ? c.weight : 0), 0);
     const bearishScore = bearishConditions.reduce((acc, c) => acc + (c.satisfied ? c.weight : 0), 0);
 
-    if (supportTouched && supportConfirmClose && nearestSupport) {
+    if (supportTouched && supportConfirmClose && nearestSupport && (supportStrong || lowerWick >= body * 0.8)) {
       return {
         strategyId: 'support_resistance',
         strategyName: 'Support / Resistance',
@@ -129,7 +143,7 @@ export class SupportResistanceStrategy {
       };
     }
 
-    if (resistanceTouched && resistanceConfirmClose && nearestResistance) {
+    if (resistanceTouched && resistanceConfirmClose && nearestResistance && (resistanceStrong || upperWick >= body * 0.8)) {
       return {
         strategyId: 'support_resistance',
         strategyName: 'Support / Resistance',

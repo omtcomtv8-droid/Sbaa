@@ -38,8 +38,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       : 'wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket'
   );
   const [session, setSession] = useState(currentSession);
-  const [uid, setUid] = useState(String(currentUid || ''));
-  const demoMode = false;
+  const sanitizeNumericUid = (val: string | number | null | undefined): string => {
+    const s = String(val ?? '').trim();
+    return /^\d+$/.test(s) && Number(s) > 0 ? s : '';
+  };
+
+  const [uid, setUid] = useState(sanitizeNumericUid(currentUid));
   const [audioEnabled, setAudioEnabled] = useState(true);
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [testingConn, setTestingConn] = useState(false);
@@ -59,14 +63,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           : 'wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket'
       );
       setSession(currentSession || '');
-      setUid(currentUid ? String(currentUid) : '');
+      setUid(sanitizeNumericUid(currentUid));
       setTestResult(null);
       setSavedSuccess(false);
     }
-  }, [isOpen, currentEndpoint, currentSession, currentUid]);
+  }, [isOpen, currentEndpoint, currentSession, currentUid, isDemo]);
 
   const parsedToken = useMemo(() => parsePocketOptionTokenInput(session, uid), [session, uid]);
-  const detectedMode = parsedToken.payloadDetectedMode;
+  const isTokenRecognized = parsedToken.isValid;
 
   const handleTestConnection = async () => {
     if (!session || !session.trim()) return;
@@ -77,16 +81,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         endpoint?.trim() && !endpoint.includes('demo-api-')
           ? endpoint.trim()
           : 'wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket';
-      const safeRes = await safeFetchJson<any>('/api/account/connect', {
+      const cleanNumericUid =
+        sanitizeNumericUid(uid) || (parsedToken.detectedUid ? String(parsedToken.detectedUid) : '');
+      const safeRes = await safeFetchJson<any>('/api/ssd/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          sessionToken: parsedToken.cleanSession || session,
+          sessionToken: session.trim(),
           endpoint: effectiveEndpoint,
-          uid: uid || (parsedToken.detectedUid ? String(parsedToken.detectedUid) : ''),
+          uid: cleanNumericUid,
           isDemo: false,
           mode: 'REAL',
-          timeoutMs: 10000,
+          timeoutMs: 12000,
         }),
       });
       const data: any = safeRes.data || {
@@ -98,12 +104,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             : 'Pocket Option Gateway unreachable. Please check connection and session token.'),
       };
 
+      const ok = Boolean(safeRes.ok && (data.success || data.ok));
+      if (ok && data.diagnostics?.authDiagnostic?.uid) {
+        setUid(sanitizeNumericUid(data.diagnostics.authDiagnostic.uid) || cleanNumericUid);
+      }
+
       setTestResult({
-        success: Boolean(safeRes.ok && (data.success || data.ok)),
+        success: ok,
         state: data.state || (data.success ? 'CONNECTED' : 'FAILED'),
         error: data.error || safeRes.error || data.diagnostics?.authError || data.diagnostics?.error,
         balance: data.balance ?? data.account?.balance,
-        accountMode: data.accountMode || 'REAL',
+        accountMode: 'REAL',
       });
     } catch (err: any) {
       setTestResult({
@@ -127,15 +138,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   if (!isOpen) return null;
 
   const handleSave = () => {
-    const cleanSess = parsedToken.cleanSession || session;
-    const cleanUid = uid || (parsedToken.detectedUid ? String(parsedToken.detectedUid) : '');
+    const rawSess = session.trim() || parsedToken.cleanSession;
+    const cleanUid = sanitizeNumericUid(uid) || (parsedToken.detectedUid ? String(parsedToken.detectedUid) : '');
     if (onSave) {
       if (onSave.length >= 3) {
-        (onSave as any)(endpoint, cleanSess, false, strategySettings || ({} as any), cleanUid);
+        (onSave as any)(endpoint, rawSess, false, strategySettings || ({} as any), cleanUid);
       } else {
         (onSave as any)({
           endpoint,
-          session: cleanSess,
+          session: rawSess,
           uid: cleanUid,
           isDemo: false,
           audioEnabled,
@@ -213,9 +224,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="p-5 overflow-y-auto space-y-4 flex-1 bg-[#080C15]">
           {activeTab === 'connection' && (
             <div className="space-y-4">
-              <div className="p-3.5 rounded-xl border bg-emerald-500/[0.08] border-emerald-500/35 text-emerald-300 text-xs font-bold flex items-center justify-between">
-                <span>{isRTL ? 'نوع الحساب النشط: حقيقي مباشر (REAL LIVE فقط)' : 'Active Account Mode: REAL LIVE Only'}</span>
-                <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30">isDemo = 0</span>
+              <div className="p-3.5 rounded-xl border text-xs font-bold flex flex-wrap items-center justify-between gap-2 bg-amber-500/[0.08] border-amber-500/35 text-amber-300">
+                <span>
+                  {isRTL
+                    ? 'وضع الحساب النشط: حساب حقيقي مباشر (REAL LIVE)'
+                    : 'Active Mode: Live REAL Account'}
+                </span>
+                <span className="px-2.5 py-0.5 rounded font-mono text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/45">
+                  REAL
+                </span>
               </div>
 
               <div>
@@ -277,11 +294,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
                 <input
                   type="text"
+                  dir="ltr"
+                  inputMode="numeric"
                   value={uid}
-                  onChange={(e) => setUid(e.target.value)}
-                  placeholder="e.g. 7849102"
+                  onChange={(e) => setUid(e.target.value.replace(/[^\d]/g, ''))}
+                  placeholder="e.g. 98148605"
                   className="w-full py-2.5 px-3.5 sabaa-well rounded-xl text-slate-100 font-mono tabular-nums text-xs focus:outline-none focus:border-amber-400"
                 />
+                {session.trim() && parsedToken.formatCode === 'PHP_SERIALIZED_SSD' && !sanitizeNumericUid(uid) && (
+                  <p className="mt-1.5 text-[11px] text-amber-300/90 leading-relaxed">
+                    {isRTL
+                      ? 'تنبيه: الصيغة المختصرة (a:4:{...}) لا تتضمن UID — أدخل رقم UID أو الصق الحزمة الكاملة 42["auth",{...}] لضمان نجاح المصادقة.'
+                      : 'Note: Raw a:4:{...} token does not embed your UID. Enter your numeric UID or paste the full 42["auth",{...}] frame.'}
+                  </p>
+                )}
               </div>
 
               <div>
@@ -289,15 +315,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="block text-xs font-semibold text-slate-300">
                     {isRTL ? 'جلسة الاتصال (Session / SSD Token)' : 'Session / SSD Token'}
                   </label>
-                  {detectedMode && (
-                    <span className={`text-[10px] font-mono px-2 py-0.5 rounded font-bold border ${
-                      detectedMode === 'REAL'
-                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                        : 'bg-rose-500/15 text-rose-300 border-rose-500/35'
-                    }`}>
-                      {detectedMode === 'REAL'
-                        ? (isRTL ? 'تم اكتشافه: حساب حقيقي' : 'Detected: REAL')
-                        : (isRTL ? 'مرفوض: حساب تجريبي (isDemo=1)' : 'Rejected: DEMO (isDemo=1)')}
+                  {isTokenRecognized && session.trim().length >= 8 && (
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded font-bold border bg-amber-500/15 text-amber-300 border-amber-500/35">
+                      {isRTL ? 'جلسة صالحة (حساب حقيقي REAL)' : 'Valid Token (REAL Mode)'}
                     </span>
                   )}
                 </div>

@@ -5,6 +5,7 @@ export interface NormalizedCodeResult {
   formatted: string;
   firestoreDocId: string;
   isMasterAdmin: boolean;
+  isValidFormat: boolean;
 }
 
 const INVISIBLE_CHARS_REGEX = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF\u00A0]/g;
@@ -46,21 +47,29 @@ export function normalizeActivationCode(rawInput: string): NormalizedCodeResult 
     // fallback to original candidate
   }
 
-  // Extract explicit SABAA token if user pasted an entire Telegram share message
-  const sabaaMatch = candidate
-    .toUpperCase()
-    .match(/SABAA[\s-]*([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})/);
-  if (sabaaMatch) {
-    const formatted = `SABAA-${sabaaMatch[1]}-${sabaaMatch[2]}-${sabaaMatch[3]}`;
-    const alphanumeric = `SABAA${sabaaMatch[1]}${sabaaMatch[2]}${sabaaMatch[3]}`;
-    return {
-      raw,
-      cleaned: formatted,
-      alphanumeric,
-      formatted,
-      firestoreDocId: alphanumeric,
-      isMasterAdmin: false,
-    };
+  // Extract explicit SABAA token even with formatting spaces/newlines/dashes inside or between chunks
+  const extractSabaa = (text: string) =>
+    text.toUpperCase().match(/S[\s-]*A[\s-]*B[\s-]*A[\s-]*A((?:[\s-]*[A-Z0-9]){12})/);
+
+  const sabaaMatch = extractSabaa(candidate) || (candidate !== step1 ? extractSabaa(step1) : null);
+  if (sabaaMatch && sabaaMatch[1]) {
+    const suffix = sabaaMatch[1].replace(/[^A-Z0-9]/g, '');
+    if (suffix.length === 12) {
+      const c1 = suffix.slice(0, 4);
+      const c2 = suffix.slice(4, 8);
+      const c3 = suffix.slice(8, 12);
+      const formatted = `SABAA-${c1}-${c2}-${c3}`;
+      const alphanumeric = `SABAA${suffix}`;
+      return {
+        raw,
+        cleaned: formatted,
+        alphanumeric,
+        formatted,
+        firestoreDocId: alphanumeric,
+        isMasterAdmin: false,
+        isValidFormat: true,
+      };
+    }
   }
 
   // Extract master code pattern if embedded cleanly (alone or with whitespace/dashes)
@@ -74,6 +83,7 @@ export function normalizeActivationCode(rawInput: string): NormalizedCodeResult 
       formatted: 'SBAA0000',
       firestoreDocId: 'SBAA0000',
       isMasterAdmin: true,
+      isValidFormat: true,
     };
   }
 
@@ -89,10 +99,11 @@ export function normalizeActivationCode(rawInput: string): NormalizedCodeResult 
       formatted: `SABAA-${c1}-${c2}-${c3}`,
       firestoreDocId: compactAlphaNum,
       isMasterAdmin: false,
+      isValidFormat: true,
     };
   }
 
-  const cleaned = upper.replace(/\s+/g, '');
+  const cleaned = upper.replace(/\s+/g, '').replace(/-+/g, '-').replace(/^-|-$/g, '');
   const firestoreDocId = compactAlphaNum || cleaned.replace(/[^A-Z0-9_-]/g, '');
 
   return {
@@ -102,5 +113,6 @@ export function normalizeActivationCode(rawInput: string): NormalizedCodeResult 
     formatted: cleaned,
     firestoreDocId,
     isMasterAdmin: false,
+    isValidFormat: /^SABAA[A-Z0-9]{12}$/.test(compactAlphaNum),
   };
 }

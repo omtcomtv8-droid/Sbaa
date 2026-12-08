@@ -4,6 +4,7 @@ import {
   GoogleAuthProvider,
   signInWithPopup,
   signOut,
+  onIdTokenChanged,
   User as FirebaseUser,
 } from 'firebase/auth';
 import {
@@ -11,6 +12,7 @@ import {
   doc,
   setDoc,
   getDoc,
+  deleteDoc,
   getDocFromServer,
   Firestore,
 } from 'firebase/firestore';
@@ -107,13 +109,43 @@ if (typeof window !== 'undefined') {
   void testConnection();
 }
 
+function formatFirebaseAuthError(err: any): string {
+  const code = String(err?.code || '');
+  const rawMsg = String(err?.message || '');
+  if (code === 'auth/popup-blocked') {
+    return 'تم حظر نافذة تسجيل الدخول المنبثقة من المتصفح. يرجى السماح بالنوافذ المنبثقة لهذا الموقع ثم إعادة المحاولة.';
+  }
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return 'تم إغلاق نافذة اختيار حساب Google قبل إتمام تسجيل الدخول.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return 'هذا النطاق غير مضاف في قائمة النطاقات المصرح بها في إعدادات Firebase Auth (Authorized Domains).';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'تعذر الاتصال بخدمة المصادقة. يرجى التحقق من اتصال الإنترنت والمحاولة مجدداً.';
+  }
+  return rawMsg || 'تعذر إتمام تسجيل الدخول بحساب Google.';
+}
+
 export async function signInWithGoogle(): Promise<{ user?: FirebaseUser; error?: string }> {
   try {
+    googleProvider.setCustomParameters({ prompt: 'select_account' });
     const result = await signInWithPopup(auth, googleProvider);
     return { user: result.user };
   } catch (err: any) {
-    console.warn('[Firebase Auth] signInWithPopup error or popup closed:', err.message);
-    return { error: err.message };
+    console.warn('[Firebase Auth] signInWithPopup error or popup closed:', err?.code || err?.message);
+    return { error: formatFirebaseAuthError(err) };
+  }
+}
+
+export async function switchGoogleAccount(): Promise<{ user?: FirebaseUser; error?: string }> {
+  try {
+    googleProvider.setCustomParameters({ prompt: 'select_account' });
+    const result = await signInWithPopup(auth, googleProvider);
+    return { user: result.user };
+  } catch (err: any) {
+    console.warn('[Firebase Auth] switchGoogleAccount error:', err?.code || err?.message);
+    return { error: formatFirebaseAuthError(err) };
   }
 }
 
@@ -142,15 +174,25 @@ export async function saveUserConnectionConfig(
   if (!uid) return;
   if (auth.currentUser && auth.currentUser.uid !== uid) return;
 
+  const validStatuses = ['connected', 'disconnected', 'connecting', 'failed'] as const;
+  const rawStatus = String(config.status || 'connected');
+  const safeStatus = (validStatuses as readonly string[]).includes(rawStatus) ? rawStatus : 'connected';
+  const safeEndpoint = String(
+    config.endpoint || 'wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket'
+  ).slice(0, 500);
+  const safeAccountUid = String(config.accountUid || '').slice(0, 128);
+  const safeIsDemo = Boolean(config.isDemo);
+
   const sanitizedLocal: UserConnectionConfig = {
-    endpoint: String(
-      config.endpoint || 'wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket'
-    ),
-    isDemo: true,
-    accountUid: String(config.accountUid || ''),
-    sessionTokenMasked: config.sessionTokenMasked ? String(config.sessionTokenMasked) : undefined,
-    demoBalance: typeof config.demoBalance === 'number' ? Number(config.demoBalance) : undefined,
-    status: String(config.status || 'connected'),
+    endpoint: safeEndpoint,
+    isDemo: safeIsDemo,
+    accountUid: safeAccountUid,
+    sessionTokenMasked: config.sessionTokenMasked ? String(config.sessionTokenMasked).slice(0, 64) : undefined,
+    demoBalance:
+      typeof config.demoBalance === 'number' && Number.isFinite(config.demoBalance) && config.demoBalance >= 0
+        ? Math.min(config.demoBalance, 10000000)
+        : undefined,
+    status: safeStatus,
     updatedAt: new Date().toISOString(),
   };
 
@@ -162,7 +204,7 @@ export async function saveUserConnectionConfig(
     const firestorePayload: Record<string, any> = {
       userId: uid,
       endpoint: sanitizedLocal.endpoint,
-      isDemo: true,
+      isDemo: safeIsDemo,
       accountUid: sanitizedLocal.accountUid,
       status: sanitizedLocal.status,
       updatedAt: sanitizedLocal.updatedAt,
@@ -220,6 +262,21 @@ export async function getCurrentIdToken(forceRefresh = false): Promise<string | 
     console.warn('[Firebase Auth] getIdToken warning:', err);
     return null;
   }
+}
+
+export function onFirebaseIdTokenChanged(cb: (token: string | null) => void): () => void {
+  return onIdTokenChanged(auth, async (fbUser) => {
+    if (!fbUser) {
+      cb(null);
+      return;
+    }
+    try {
+      const tok = await fbUser.getIdToken();
+      cb(tok || null);
+    } catch {
+      cb(null);
+    }
+  });
 }
 
 export interface FirestoreUserProfileInput {
@@ -296,24 +353,152 @@ export async function syncUserProfileToFirestore(
 }
 
 export async function saveTradeOrderToFirestore(uid: string, order: any): Promise<void> {
-  if (!uid || !firestoreDb) return;
-  const orderId = String(order.id || order.orderId || `order_${Date.now()}`);
+  if (!uid || !firestoreDb || !auth.currentUser || auth.currentUser.uid !== uid) return;
+  const orderId =
+    String(order?.id || order?.orderId || `order_${Date.now()}`)
+      .replace(/[/\\\x00-\x1f\x7f]/g, '_')
+      .trim()
+      .slice(0, 128) || `order_${Date.now()}`;
   const path = `users/${uid}/orders/${orderId}`;
   try {
     const ref = doc(firestoreDb, 'users', uid, 'orders', orderId);
+    const rawDir = String(order?.direction || (order?.action === 'put' || order?.action === 'sell' ? 'SELL' : 'BUY')).toUpperCase();
+    const direction = rawDir === 'SELL' ? 'SELL' : 'BUY';
+    const rawAmt = Number(order?.amount);
+    const amount = Number.isFinite(rawAmt) && rawAmt > 0 ? Math.min(100000, Math.round(rawAmt * 100) / 100) : 1;
+    const rawStatus = String(order?.status || 'EXECUTED').toUpperCase();
+    const status = (['PENDING', 'EXECUTED', 'CLOSED', 'REJECTED'] as const).includes(rawStatus as any)
+      ? rawStatus
+      : 'EXECUTED';
     const cleanPayload: Record<string, any> = {
       orderId,
       userId: uid,
-      symbol: String(order.symbol || order.asset || 'EURUSD_otc'),
-      direction: String(order.direction || (order.action === 'put' ? 'SELL' : 'BUY')),
-      amount: Number(order.amount || 1),
-      status: String(order.status || 'EXECUTED'),
-      timestamp: String(order.timestamp || new Date().toISOString()),
+      symbol: (String(order?.symbol || order?.asset || 'EURUSD_otc').trim() || 'EURUSD_otc').slice(0, 64),
+      direction,
+      amount,
+      status,
+      timestamp: String(order?.timestamp || new Date().toISOString()).slice(0, 64),
     };
-    if (order.entryPrice !== undefined) cleanPayload.entryPrice = Number(order.entryPrice);
-    if (order.timeframe !== undefined) cleanPayload.timeframe = Number(order.timeframe);
+    const entryPrice = Number(order?.entryPrice);
+    if (order?.entryPrice !== undefined && Number.isFinite(entryPrice)) {
+      cleanPayload.entryPrice = entryPrice;
+    }
+    const timeframe = Number(order?.timeframe);
+    if (order?.timeframe !== undefined && Number.isFinite(timeframe) && timeframe > 0 && timeframe <= 86400) {
+      cleanPayload.timeframe = Math.round(timeframe);
+    }
     await setDoc(ref, cleanPayload, { merge: true });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
 }
+
+export interface UserSsdConnectionMetadata {
+  id: string;
+  user_id: string;
+  provider: 'pocket_option';
+  account_reference?: string;
+  connection_status: 'CONNECTED' | 'DISCONNECTED' | 'FAILED' | 'CONNECTING';
+  account_type: 'REAL' | 'DEMO';
+  created_at: string;
+  updated_at: string;
+  last_verified_at?: string | null;
+  endpoint?: string;
+  session_token_masked?: string;
+  session_masked?: string;
+  demo_balance?: number | null;
+}
+
+export async function saveUserSsdConnectionToFirestore(
+  uid: string,
+  metadata: Partial<UserSsdConnectionMetadata>
+): Promise<void> {
+  if (!uid || !firestoreDb || !auth.currentUser || auth.currentUser.uid !== uid) return;
+  const path = `user_ssd_connections/${uid}`;
+  const ref = doc(firestoreDb, 'user_ssd_connections', uid);
+
+  let existingCreatedAt: string | undefined;
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      const data = snap.data();
+      if (typeof data?.created_at === 'string' && data.created_at.length > 0) {
+        existingCreatedAt = data.created_at;
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+
+  const nowIso = new Date().toISOString();
+  const validStatuses = ['CONNECTED', 'DISCONNECTED', 'FAILED', 'CONNECTING'] as const;
+  const statusRaw = String(metadata.connection_status || 'CONNECTED').toUpperCase();
+  const safeStatus = (validStatuses as readonly string[]).includes(statusRaw)
+    ? (statusRaw as UserSsdConnectionMetadata['connection_status'])
+    : 'CONNECTED';
+  const safeAccountType: 'REAL' | 'DEMO' = metadata.account_type === 'DEMO' ? 'DEMO' : 'REAL';
+  const rawAccountRef =
+    typeof metadata.account_reference === 'string' && metadata.account_reference.trim().length > 0
+      ? metadata.account_reference.trim()
+      : uid.slice(0, 16);
+
+  const payload: Record<string, any> = {
+    id: uid,
+    user_id: uid,
+    provider: 'pocket_option',
+    account_reference: rawAccountRef.slice(0, 64),
+    connection_status: safeStatus,
+    account_type: safeAccountType,
+    created_at: existingCreatedAt || metadata.created_at || nowIso,
+    updated_at: nowIso,
+  };
+
+  if (metadata.last_verified_at && typeof metadata.last_verified_at === 'string') {
+    payload.last_verified_at = metadata.last_verified_at.slice(0, 64);
+  }
+  if (metadata.endpoint && typeof metadata.endpoint === 'string') {
+    payload.endpoint = metadata.endpoint.slice(0, 256);
+  }
+  const maskedPreview = metadata.session_token_masked || metadata.session_masked;
+  if (maskedPreview && typeof maskedPreview === 'string') {
+    payload.session_token_masked = maskedPreview.slice(0, 64);
+  }
+  if (typeof metadata.demo_balance === 'number' && Number.isFinite(metadata.demo_balance) && metadata.demo_balance >= 0) {
+    payload.demo_balance = Math.min(metadata.demo_balance, 10000000);
+  }
+
+  try {
+    await setDoc(ref, payload, { merge: true });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function getUserSsdConnectionFromFirestore(
+  uid: string
+): Promise<UserSsdConnectionMetadata | null> {
+  if (!uid || !firestoreDb || !auth.currentUser || auth.currentUser.uid !== uid) return null;
+  const path = `user_ssd_connections/${uid}`;
+  try {
+    const ref = doc(firestoreDb, 'user_ssd_connections', uid);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return null;
+    const data = snap.data() as any;
+    if (data?.user_id && data.user_id !== uid) return null;
+    return data as UserSsdConnectionMetadata;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function deleteUserSsdConnectionFromFirestore(uid: string): Promise<void> {
+  if (!uid || !firestoreDb || !auth.currentUser || auth.currentUser.uid !== uid) return;
+  const path = `user_ssd_connections/${uid}`;
+  try {
+    const ref = doc(firestoreDb, 'user_ssd_connections', uid);
+    await deleteDoc(ref);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+

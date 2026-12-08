@@ -96,7 +96,7 @@ export const SignalPanel: React.FC<SignalPanelProps> = ({
   const details = signal?.details || [];
   const expiry = signal?.expiryRecommendation || '1 Minute';
   const confirmations = signal?.confirmations ?? 0;
-  const totalStrategies = signal?.totalStrategies ?? (signal?.strategies?.length || 21);
+  const totalStrategies = signal?.totalStrategies ?? (signal?.strategies?.length || 26);
   const asset = signal?.asset || 'EURUSD_otc';
   const timeframe = signal?.timeframe || 60;
   const tfLabel = timeframe >= 60 ? `${Math.round(timeframe / 60)} MIN` : `${timeframe} SEC`;

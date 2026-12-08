@@ -131,8 +131,14 @@ assert(!cardContent.includes('أرقام تجريبية'), 'Must NOT contain أ�
 assert(!cardContent.includes('Simulated Data'), 'Must NOT contain Simulated Data');
 assert(!cardContent.includes('SIMULATED'), 'Must NOT contain SIMULATED badge');
 assert(!cardContent.includes('نشاط تجريبي — Demo'), 'Must NOT contain نشاط تجريبي — Demo');
-assert(cardContent.includes('نشاط حقيقي — Real Activity'), 'Must contain نشاط حقيقي — Real Activity');
-assert(cardContent.includes('بيانات حقيقية 100%'), 'Must guarantee 100% real data');
+assert(
+  cardContent.includes('نشاط محرك المنصة اللحظي') || cardContent.includes('نشاط حقيقي — Real Activity'),
+  'Must contain live/real activity heading'
+);
+assert(
+  cardContent.includes('مستمدة 100% من محرك المنصة الفعلي') || cardContent.includes('بيانات حقيقية 100%'),
+  'Must guarantee 100% real data'
+);
 
 // Clean up
 DemoMetricsService.stop();

@@ -30,31 +30,37 @@ const TIMEFRAMES = [
   { label: '1D', value: 86400 },
 ];
 
-const STRATEGIES: { id: StrategyName; label: string; desc: string }[] = [
-  { id: 'confluence', label: '★ Multi-Strategy Confluence', desc: 'Weighted institutional scoring across active strategies' },
-  { id: 'ema_trend', label: 'EMA Trend Momentum (9/21)', desc: 'Fast EMA crossover and directional slope filter' },
-  { id: 'sma_crossover', label: 'SMA Crossover (20/50)', desc: 'Classical moving average trend shift' },
-  { id: 'ma_alignment', label: 'MA Ribbon Alignment', desc: 'Hierarchical bullish/bearish alignment' },
-  { id: 'rsi_momentum', label: 'RSI Momentum Expansion', desc: 'Bullish (RSI>55) and Bearish (RSI<45) momentum' },
-  { id: 'rsi_reversal', label: 'RSI Mean Reversion', desc: 'Extreme oversold (≤30) and overbought (≥70) reversals' },
-  { id: 'macd', label: 'MACD Trend & Cross', desc: 'Histogram acceleration & signal line crossovers' },
-  { id: 'bollinger_bounce', label: 'Bollinger Band Bounce', desc: 'Mean reversion off ±2 std deviation bands' },
-  { id: 'stochastic', label: 'Stochastic Oscillator', desc: 'Overbought/oversold %K/%D crossover' },
-  { id: 'cci', label: 'Commodity Channel Index', desc: 'Cyclical momentum threshold crossovers' },
-  { id: 'adx_trend', label: 'ADX Trend Strength', desc: 'Directional movement system (DI+/DI-) & ADX' },
-  { id: 'parabolic_sar', label: 'Parabolic SAR Acceleration', desc: 'Stop and reverse trend following' },
-  { id: 'ichimoku', label: 'Ichimoku Kumo Cloud', desc: 'Tenkan/Kijun cross and cloud breakout' },
-  { id: 'candlestick', label: 'Candlestick Formations', desc: 'Engulfing, pinbar, hammer & star patterns' },
-  { id: 'support_resistance', label: 'Support & Resistance', desc: 'Liquid bounce and rejection at key levels' },
-  { id: 'breakout', label: 'Volatility Channel Breakout', desc: 'Donchian & ATR high/low channel expansion' },
-  { id: 'market_structure', label: 'Market Structure (BOS/CHoCH)', desc: 'Higher Highs / Higher Lows swing analysis' },
-  { id: 'pivot_point', label: 'Floor Trader Pivot Points', desc: 'Daily PP, S1/S2, R1/R2 reaction zones' },
-  { id: 'fibonacci', label: 'Fibonacci Retracements', desc: 'Golden 61.8% and 50% retracement levels' },
-  { id: 'price_action', label: 'Smart Money Concepts (SMC)', desc: 'Order blocks & Fair Value Gaps (FVG)' },
-  { id: 'atr_volatility', label: 'ATR Volatility Filter', desc: 'Regime filtering based on relative ATR' },
-  { id: 'gann_price_time', label: 'W.D. Gann Price/Time Analysis', desc: 'Gann 8ths, 1x1 angles, price-time squaring & cycles' },
-  { id: 'elliott_wave', label: 'Ralph Nelson Elliott Wave', desc: '5-wave impulse & ABC corrective structure validation' },
-  { id: 'darvas_box', label: 'Nicolas Darvas Box Strategy', desc: 'Upper/lower consolidation box breakouts and trailing stops' },
+const STRATEGIES: { id: StrategyName; label: string; labelAr: string; labelRu: string; desc: string }[] = [
+  { id: 'confluence', label: '★ Multi-Strategy Confluence', labelAr: '★ التوافق متعدد الاستراتيجيات (الذكي)', labelRu: '★ Мультистратегическая конфлюэнция', desc: 'Weighted institutional scoring across all 26 active strategies' },
+  { id: 'ema_trend', label: 'EMA Trend Momentum (9/21)', labelAr: 'زخم اتجاه المتوسطات الأسية (EMA 9/21)', labelRu: 'Трендовый импульс EMA (9/21)', desc: 'Fast EMA crossover and directional slope filter' },
+  { id: 'sma_crossover', label: 'SMA Crossover (20/50)', labelAr: 'تقاطع المتوسطات البسيطة (SMA 20/50)', labelRu: 'Пересечение SMA (20/50)', desc: 'Classical moving average trend shift' },
+  { id: 'ma_alignment', label: 'MA Ribbon Alignment', labelAr: 'تراصف شريط المتوسطات المتحركة', labelRu: 'Выравнивание ленты MA', desc: 'Hierarchical bullish/bearish alignment' },
+  { id: 'rsi_momentum', label: 'RSI Momentum Expansion', labelAr: 'توسع زخم القوة النسبية (RSI)', labelRu: 'Импульс RSI', desc: 'Bullish (RSI>55) and Bearish (RSI<45) momentum' },
+  { id: 'rsi_reversal', label: 'RSI Mean Reversion', labelAr: 'الارتداد المتوسط للقوة النسبية (RSI)', labelRu: 'Возврат к среднему RSI', desc: 'Extreme oversold (≤30) and overbought (≥70) reversals' },
+  { id: 'macd', label: 'MACD Trend & Cross', labelAr: 'اتجاه وتقاطع الماكد (MACD)', labelRu: 'Тренд и пересечение MACD', desc: 'Histogram acceleration & signal line crossovers' },
+  { id: 'bollinger_bounce', label: 'Bollinger Band Bounce', labelAr: 'ارتداد نطاقات بولينجر', labelRu: 'Отскок от полос Боллинджера', desc: 'Mean reversion off ±2 std deviation bands' },
+  { id: 'stochastic', label: 'Stochastic Oscillator', labelAr: 'مذبذب ستوكاستيك (Stochastic)', labelRu: 'Осциллятор Стохастик', desc: 'Overbought/oversold %K/%D crossover' },
+  { id: 'cci_strategy', label: 'Commodity Channel Index', labelAr: 'مؤشر قناة السلع (CCI)', labelRu: 'Индекс товарного канала (CCI)', desc: 'Cyclical momentum threshold crossovers (±100)' },
+  { id: 'adx_trend', label: 'ADX Trend Strength', labelAr: 'قوة الاتجاه (ADX)', labelRu: 'Сила тренда ADX', desc: 'Directional movement system (DI+/DI-) & ADX' },
+  { id: 'parabolic_sar', label: 'Parabolic SAR Acceleration', labelAr: 'تسارع بارابوليك سار (SAR)', labelRu: 'Ускорение Parabolic SAR', desc: 'Stop and reverse trend following' },
+  { id: 'supertrend', label: 'SuperTrend Dynamic Volatility', labelAr: 'سوبرترند للتقلب الديناميكي (SuperTrend)', labelRu: 'Динамический SuperTrend', desc: 'ATR-based adaptive trend direction flips' },
+  { id: 'ichimoku_cloud', label: 'Ichimoku Kumo Cloud', labelAr: 'سحابة إيشيموكو (Ichimoku)', labelRu: 'Облако Ишимоку (Kumo)', desc: 'Tenkan/Kijun cross and cloud breakout' },
+  { id: 'candlestick_pattern', label: 'Candlestick Formations', labelAr: 'نماذج الشموع اليابانية', labelRu: 'Свечные формации', desc: 'Engulfing, pinbar, hammer, dark cloud & star patterns' },
+  { id: 'support_resistance', label: 'Support & Resistance', labelAr: 'مناطق الدعم والمقاومة', labelRu: 'Поддержка и сопротивление', desc: 'Liquid bounce and rejection at key levels' },
+  { id: 'breakout', label: 'Volatility Channel Breakout', labelAr: 'اختراق قناة التقلب (ATR/Donchian)', labelRu: 'Пробой канала волатильности', desc: 'Donchian & ATR high/low channel expansion' },
+  { id: 'market_structure', label: 'Market Structure & SMC (BOS/CHoCH)', labelAr: 'هيكل السوق والأموال الذكية (BOS/CHoCH)', labelRu: 'Структура рынка и SMC', desc: 'Higher Highs / Higher Lows, BOS & CHoCH analysis' },
+  { id: 'pivot_point', label: 'Floor Trader Pivot Points', labelAr: 'نقاط البيفوت الكلاسيكية (Pivot)', labelRu: 'Точки пивот (Pivot Points)', desc: 'Daily PP, S1/S2, R1/R2 reaction zones' },
+  { id: 'fibonacci', label: 'Fibonacci Retracements', labelAr: 'تصحيحات فيبوناتشي الذهبية', labelRu: 'Коррекция Фибоначчи', desc: 'Golden 61.8% and 50% retracement levels' },
+  { id: 'price_action', label: 'Price Action Wick Dynamics', labelAr: 'ديناميكيات حركة السعر والذيل (Price Action)', labelRu: 'Динамика Price Action', desc: 'Pinbar wick rejection, absorption & directional bars' },
+  { id: 'atr_volatility', label: 'ATR Volatility Filter', labelAr: 'فلتر تقلب (ATR)', labelRu: 'Фильтр волатильности ATR', desc: 'Volatility expansion breakout confirmation' },
+  { id: 'volume_flow', label: 'Volume Flow & Accumulation (CMF)', labelAr: 'تدفق السيولة والتجميع (CMF/OBV)', labelRu: 'Поток объёма и накопление', desc: 'Chaikin Money Flow & OBV directional volume pressure' },
+  { id: 'multi_confluence', label: 'Multi-Confluence 6-Indicator Core', labelAr: 'نواة التوافق متعدد المؤشرات (6 عوامل)', labelRu: 'Мультиконфлюэнция (6 факторов)', desc: 'Internal 6-factor trend/oscillator confirmation module' },
+  { id: 'gann_price_time', label: 'W.D. Gann Price/Time Analysis', labelAr: 'تحليل السعر والزمن (W.D. Gann)', labelRu: 'Анализ цены и времени Ганна', desc: 'Gann 8ths, 1x1 angles, price-time squaring & cycles' },
+  { id: 'elliott_wave', label: 'Ralph Nelson Elliott Wave', labelAr: 'موجات إليوت الهيكلية (Elliott Wave)', labelRu: 'Волны Эллиотта', desc: '5-wave impulse & ABC corrective structure validation' },
+  { id: 'darvas_box', label: 'Nicolas Darvas Box Strategy', labelAr: 'استراتيجية صناديق دارفاس (Darvas Box)', labelRu: 'Коробки Дарваса (Darvas Box)', desc: 'Upper/lower consolidation box breakouts and trailing stops' },
+  { id: 'trend_following_pro', label: 'TREND FOLLOWING PRO (Python)', labelAr: 'تتبع الاتجاه الاحترافي (محرك بايثون)', labelRu: 'TREND FOLLOWING PRO (Python)', desc: 'Python EMA 50/200 + ADX selective trend-following pullback engine' },
+  { id: 'turtle_pro', label: 'Richard Dennis Turtle Trading Pro', labelAr: 'نظام السلاحف الاحترافي (ريتشارد دينيس)', labelRu: 'Черепаховая система Денниса Pro', desc: 'Donchian S1(20/10) + S2(55/20), Whipsaw filter, 2N SL & 0.5N Pyramiding' },
+  { id: 'ptj_pro', label: 'Paul Tudor Jones PRO System', labelAr: 'نظام بول تيودور جونز الاحترافي (PTJ PRO)', labelRu: 'Система Пола Тюдора Джонса PRO', desc: 'SMA 200 + EMA 50 pullback, RSI 50, Swing SL, 1R-5R & 100-pt rule score' },
 ];
 
 export const AssetSelector: React.FC<AssetSelectorProps> = ({
@@ -163,7 +169,19 @@ export const AssetSelector: React.FC<AssetSelectorProps> = ({
                     <strong className="text-emerald-400 font-bold">{activeAssetObj.payout}%</strong>
                   </span>
                   <span className="text-white/20">·</span>
-                  <span className="uppercase">{activeAssetObj.type}</span>
+                  <span className="uppercase">
+                    {language === 'ar'
+                      ? activeAssetObj.type === 'currency'
+                        ? 'عملات'
+                        : activeAssetObj.type === 'crypto'
+                        ? 'رقمية'
+                        : activeAssetObj.type === 'stock'
+                        ? 'أسهم'
+                        : activeAssetObj.type === 'commodity'
+                        ? 'سلع'
+                        : 'أصل'
+                      : activeAssetObj.type}
+                  </span>
                 </div>
               </div>
               <ChevronDown className="w-4 h-4 text-slate-400" />
@@ -313,7 +331,7 @@ export const AssetSelector: React.FC<AssetSelectorProps> = ({
             >
               {STRATEGIES.map((s) => (
                 <option key={s.id} value={s.id} className="bg-[#060A12] text-slate-200">
-                  {s.label}
+                  {language === 'ar' ? s.labelAr : language === 'ru' ? s.labelRu : s.label}
                 </option>
               ))}
             </select>

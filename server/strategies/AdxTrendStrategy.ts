@@ -72,8 +72,9 @@ export class AdxTrendStrategy {
     }
 
     const isStrongTrend = adxData.adx >= config.threshold;
-    const isBullishDI = adxData.plusDI > adxData.minusDI;
-    const isBearishDI = adxData.minusDI > adxData.plusDI;
+    const hasSignificantDi = Math.max(adxData.plusDI, adxData.minusDI) >= 8 && Math.abs(adxData.plusDI - adxData.minusDI) >= 2;
+    const isBullishDI = hasSignificantDi && adxData.plusDI > adxData.minusDI;
+    const isBearishDI = hasSignificantDi && adxData.minusDI > adxData.plusDI;
 
     const bullishConditions: StrategyCondition[] = [
       {

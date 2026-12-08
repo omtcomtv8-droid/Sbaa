@@ -16,7 +16,7 @@ export interface ScoringContext {
   isClosedCandle: boolean;
   isStaleData?: boolean;
   isConnected?: boolean;
-  recentSignalsHistory?: Array<{ patternType: string; timestamp: number; candleIndex: number }>;
+  recentSignalsHistory?: Array<{ patternType: string; timestamp: number; candleIndex: number; candleTimestamp?: number }>;
 }
 
 export interface SbaaEvaluationResult {
@@ -55,10 +55,11 @@ export class SbaaScoringEngine {
     const lowerWickRatio = lowerWick / range0;
 
     const atrObj = calculateATR(candles, 14);
-    const atr: number = (typeof atrObj === 'number' ? atrObj : atrObj?.currentATR) ?? range0;
+    const rawAtr: number = (typeof atrObj === 'number' ? atrObj : atrObj?.currentATR) ?? range0;
+    const atr: number = Math.max(rawAtr, c0.close * 0.0001);
     const ema20 = calculateEMA(closes, 20);
     const ema50 = calculateEMA(closes, 50);
-    const ema200 = calculateEMA(closes, Math.min(200, closes.length));
+    const ema200 = closes.length >= 200 ? calculateEMA(closes, 200) : null;
     const rsi14 = calculateRSI(closes, 14);
     const macd = calculateMACD(closes, 12, 26, 9);
 
@@ -109,9 +110,15 @@ export class SbaaScoringEngine {
 
     // Filter 6: Pattern repetition on same or recent candles (3-candle cooldown)
     if (pattern && ctx.recentSignalsHistory && ctx.recentSignalsHistory.length > 0) {
-      const recentSame = ctx.recentSignalsHistory.find(
-        (s) => s.patternType === pattern.type && (n - 1) - s.candleIndex < 3
-      );
+      const tfSec = Math.max(1, ctx.timeframe || 60);
+      const recentSame = ctx.recentSignalsHistory.find((s) => {
+        if (s.patternType !== pattern.type) return false;
+        if (typeof s.candleTimestamp === 'number' && s.candleTimestamp > 0 && c0.time > 0) {
+          const candlesElapsed = Math.round((c0.time - s.candleTimestamp) / tfSec);
+          return candlesElapsed >= 0 && candlesElapsed < 3;
+        }
+        return (n - 1) - s.candleIndex < 3;
+      });
       if (recentSame) {
         blockers.push(`تكرار نفس النموذج (${pattern.nameAr}) خلال أقل من 3 شموع. تم تفعيل نظام الحماية من تكرار الإشارات.`);
       }
@@ -130,16 +137,13 @@ export class SbaaScoringEngine {
       pattern?.type?.includes('MACD') ||
       pattern?.type?.includes('SUPERTREND') ||
       pattern?.type?.includes('ALIGNMENT') ||
-      pattern?.type?.includes('INTEGRATED') ||
       pattern?.type?.includes('ICHIMOKU') ||
       pattern?.type?.includes('PARABOLIC_SAR') ||
       pattern?.type?.includes('MULTI_CONFLUENCE') ||
       pattern?.type?.includes('SMA_CROSSOVER') ||
-      pattern?.type?.includes('CCI_STRATEGY') ||
       pattern?.type?.includes('VOLUME_FLOW') ||
       pattern?.type?.includes('DARVAS') ||
       pattern?.type?.includes('ELLIOTT') ||
-      pattern?.type?.includes('GANN') ||
       pattern?.type?.includes('MARKET_STRUCTURE') ||
       pattern?.type?.includes('ATR_VOLATILITY') ||
       pattern?.type?.includes('BOLLINGER_SQUEEZE') ||
@@ -291,18 +295,23 @@ export class SbaaScoringEngine {
       structureScore = 15;
       reasons.push('تأكيد هيكلي قوي: كسر القاع وتأكيد كسر الهيكل الهابط (BOS/CHOCH)');
     } else {
-      // Evaluate recent swings
-      const last5 = candles.slice(-6);
-      const isHigherLows = last5[5].low > last5[2].low;
-      const isLowerHighs = last5[5].high < last5[2].high;
+      // Evaluate genuine recent swing progression across last 12 bars
+      const swingWindow = candles.slice(-12);
+      const halfLen = Math.floor(swingWindow.length / 2);
+      const prevLow = Math.min(...swingWindow.slice(0, halfLen).map((c) => c.low));
+      const currLow = Math.min(...swingWindow.slice(halfLen).map((c) => c.low));
+      const prevHigh = Math.max(...swingWindow.slice(0, halfLen).map((c) => c.high));
+      const currHigh = Math.max(...swingWindow.slice(halfLen).map((c) => c.high));
+      const isHigherLows = currLow > prevLow && currHigh >= prevHigh;
+      const isLowerHighs = currHigh < prevHigh && currLow <= prevLow;
       if (intendedDirection === 'BUY' && isHigherLows) {
         structureScore = 10;
-        reasons.push('تتابع قيعان صاعدة (Higher Lows) تدعم استمرار الصعود');
+        reasons.push('تتابع قمم وقيعان صاعدة (HH/HL) يدعم استمرار الصعود');
       } else if (intendedDirection === 'SELL' && isLowerHighs) {
         structureScore = 10;
-        reasons.push('تتابع قمم هابطة (Lower Highs) تدعم استمرار الهبوط');
+        reasons.push('تتابع قمم وقيعان هابطة (LH/LL) يدعم استمرار الهبوط');
       } else {
-        structureScore = 5;
+        structureScore = 0;
       }
     }
 
@@ -345,14 +354,17 @@ export class SbaaScoringEngine {
         mtfScore = 10;
         reasons.push(`توافق تام مع اتجاه الإطار الزمني الأكبر (${ctx.mtfState.timeframe}s: ${ctx.mtfState.trend})`);
       } else if (ctx.mtfState.trend === 'RANGING') {
-        mtfScore = 5;
+        mtfScore = 4;
         reasons.push(`الإطار الزمني الأكبر في حالة تذبذب عرضي`);
+      } else if (ctx.mtfState.trend === 'INSUFFICIENT') {
+        mtfScore = 0;
+        reasons.push(`بيانات الإطار الزمني الأكبر (${ctx.mtfState.timeframe}s) غير كافية (< 15 شمعة مكتملة)`);
       } else {
         mtfScore = 0;
         reasons.push(`تعارض مع الإطار الزمني الأكبر (${ctx.mtfState.timeframe}s: ${ctx.mtfState.trend})`);
       }
     } else {
-      mtfScore = 7; // Neutral baseline if MTF data pending
+      mtfScore = 0;
     }
 
     const totalScore = Math.min(

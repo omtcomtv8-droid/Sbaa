@@ -11,7 +11,7 @@ export interface AtrVolatilityConfig {
 export class AtrVolatilityStrategy {
   public static evaluate(
     candles: Candle[],
-    config: AtrVolatilityConfig = { enabled: true, period: 14, multiplier: 1.35, weight: 1.1 }
+    config: AtrVolatilityConfig = { enabled: true, period: 14, multiplier: 1.18, weight: 1.1 }
   ): StrategyResult {
     const candleTimestamp = candles.length > 0 ? candles[candles.length - 1].time : 0;
 
@@ -53,15 +53,16 @@ export class AtrVolatilityStrategy {
 
     const atrData = calculateATR(candles, config.period);
     const curr = candles[candles.length - 1];
+    const prev = candles[candles.length - 2];
 
-    if (!atrData) {
+    if (!atrData || atrData.averageATR <= 0 || atrData.currentATR <= 0) {
       return {
         strategyId: 'atr_volatility',
         strategyName: 'ATR Volatility Expansion',
         signal: 'WAIT',
         score: 0,
         weight: config.weight,
-        reasons: ['Calculating ATR metrics'],
+        reasons: ['Calculating valid ATR metrics'],
         candleTimestamp,
         dataValid: false,
         bullishScore: 0,
@@ -72,17 +73,19 @@ export class AtrVolatilityStrategy {
       };
     }
 
+    const barRange = curr.high - curr.low;
+    const bodyRatio = barRange > 0 ? Math.abs(curr.close - curr.open) / barRange : 0;
     const isExpansion = atrData.currentATR > atrData.averageATR * config.multiplier;
-    const isBullishCandle = curr.close > curr.open;
-    const isBearishCandle = curr.close < curr.open;
+    const isBullishCandle = curr.close > curr.open && bodyRatio >= 0.45 && curr.close > prev.high;
+    const isBearishCandle = curr.close < curr.open && bodyRatio >= 0.45 && curr.close < prev.low;
 
     const conditions = [
-      { name: `ATR Volatility Expansion (${atrData.currentATR.toFixed(5)} > ${atrData.averageATR.toFixed(5)} * ${config.multiplier})`, satisfied: isExpansion, weight: 50 },
-      { name: 'Expansion Directional Candle', satisfied: isBullishCandle || isBearishCandle, weight: 50 },
+      { name: `ATR Volatility Expansion (${atrData.currentATR.toFixed(5)} > ${atrData.averageATR.toFixed(5)} * ${config.multiplier})`, satisfied: isExpansion, weight: 50, isMandatory: true },
+      { name: `Solid Directional Breakout Body (Ratio ${(bodyRatio * 100).toFixed(0)}%)`, satisfied: isBullishCandle || isBearishCandle, weight: 50, isMandatory: true },
     ];
 
-    let bullishScore = isExpansion && isBullishCandle ? 80 : 20;
-    let bearishScore = isExpansion && isBearishCandle ? 80 : 20;
+    const bullishScore = isExpansion && isBullishCandle ? 82 : 20;
+    const bearishScore = isExpansion && isBearishCandle ? 82 : 20;
 
     if (isExpansion && isBullishCandle) {
       return {
@@ -93,6 +96,7 @@ export class AtrVolatilityStrategy {
         weight: config.weight,
         reasons: [
           `ATR Volatility Expansion Bullish: Current ATR (${atrData.currentATR.toFixed(5)}) > Avg ATR (${atrData.averageATR.toFixed(5)})`,
+          `Confirmed solid bullish breakout close above prior high`,
         ],
         candleTimestamp,
         dataValid: true,
@@ -113,6 +117,7 @@ export class AtrVolatilityStrategy {
         weight: config.weight,
         reasons: [
           `ATR Volatility Expansion Bearish: Current ATR (${atrData.currentATR.toFixed(5)}) > Avg ATR (${atrData.averageATR.toFixed(5)})`,
+          `Confirmed solid bearish breakdown close below prior low`,
         ],
         candleTimestamp,
         dataValid: true,

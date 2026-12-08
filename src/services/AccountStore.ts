@@ -86,7 +86,7 @@ class AccountStoreClass {
     connectionState: 'IDLE',
     accountId: null,
     accountMode: 'UNKNOWN',
-    requestedMode: 'DEMO',
+    requestedMode: 'REAL',
     modeMismatch: false,
     currency: 'USD',
     balance: null,
@@ -232,7 +232,7 @@ class AccountStoreClass {
       }
     }
 
-    const mode: AccountModeType = diag.account?.isDemo ? 'DEMO' : 'REAL';
+    const mode: AccountModeType = (diag.account as any)?.accountMode || (diag.account?.isDemo ? 'DEMO' : 'REAL');
     const finalBalance =
       diag.account?.balance !== null && diag.account?.balance !== undefined && !isNaN(diag.account.balance)
         ? diag.account.balance

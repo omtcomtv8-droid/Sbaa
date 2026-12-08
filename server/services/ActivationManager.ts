@@ -4,12 +4,26 @@ import { adminAuthService } from './AdminAuthService';
 import { normalizeActivationCode } from '../utils/codeNormalizer';
 import {
   ActivationCodeRecord,
+  ActivationErrorCode,
   CodeStatus,
   DeviceRecord,
   UserRecord,
   UserSessionRecord,
   DashboardStats,
 } from '../types/authSystemTypes';
+import type { CodeInspectionResult } from './DatabaseService';
+
+export class ActivationServiceError extends Error {
+  public readonly errorCode: ActivationErrorCode;
+  public readonly statusCode: number;
+
+  constructor(errorCode: ActivationErrorCode, message: string, statusCode = 500) {
+    super(message);
+    this.name = 'ActivationServiceError';
+    this.errorCode = errorCode;
+    this.statusCode = statusCode;
+  }
+}
 
 export class ActivationManager {
   private static instance: ActivationManager;
@@ -62,8 +76,12 @@ export class ActivationManager {
     return `${hours} Hours (ساعة)`;
   }
 
+  public async inspectCode(rawCode: string, firebaseIdToken?: string): Promise<CodeInspectionResult> {
+    return dbService.inspectCodeForAdmin(rawCode, firebaseIdToken);
+  }
+
   /**
-   * Admin generates batch or single activation codes
+   * Admin generates batch or single activation codes with mandatory cloud persistence verification
    */
   public async generateCodes(options: {
     count?: number;
@@ -76,6 +94,39 @@ export class ActivationManager {
     createdBy?: string;
     firebaseIdToken?: string;
   }): Promise<ActivationCodeRecord[]> {
+    if (!options.firebaseIdToken || !options.firebaseIdToken.trim()) {
+      throw new ActivationServiceError(
+        'AUTH_ERROR',
+        'يلزم تسجيل الدخول بحساب المالك عبر Google (المزامنة السحابية) قبل إنشاء الأكواد لضمان حفظها في قاعدة البيانات المشتركة.',
+        401
+      );
+    }
+
+    const cleanBoundEmail = options.boundUserEmail ? options.boundUserEmail.trim().toLowerCase() : null;
+    if (cleanBoundEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanBoundEmail)) {
+      throw new ActivationServiceError(
+        'INVALID_INPUT',
+        'البريد الإلكتروني المحدد لربط الكود غير صالح.',
+        400
+      );
+    }
+
+    let exactExpIso: string | null = null;
+    if (options.exactExpiration) {
+      const parsedExp = new Date(options.exactExpiration);
+      if (isNaN(parsedExp.getTime())) {
+        throw new ActivationServiceError('INVALID_INPUT', 'تاريخ الانتهاء المحدد غير صالح.', 400);
+      }
+      if (parsedExp.getTime() <= Date.now()) {
+        throw new ActivationServiceError(
+          'INVALID_INPUT',
+          'تاريخ الانتهاء المحدد يجب أن يكون في المستقبل.',
+          400
+        );
+      }
+      exactExpIso = parsedExp.toISOString();
+    }
+
     const count = Math.min(Math.max(options.count || 1, 1), 100);
     const rawDuration = Number(options.customHours || options.durationHours || 720);
     const durationHours = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 720;
@@ -89,33 +140,51 @@ export class ActivationManager {
       const codeStr = this.generateSecureCodeString();
       const codeId = `code_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
 
-      let expiresAt: string | null = null;
-      if (options.exactExpiration) {
-        const parsedExp = new Date(options.exactExpiration);
-        if (isNaN(parsedExp.getTime())) {
-          throw new Error('تاريخ الانتهاء المحدد غير صالح.');
-        }
-        expiresAt = parsedExp.toISOString();
-      }
-
       const record: ActivationCodeRecord = {
         id: codeId,
         code: codeStr,
         status: 'UNUSED',
         durationHours,
-        durationLabel: options.exactExpiration ? `محدد حتى ${new Date(expiresAt!).toLocaleDateString()}` : this.getDurationLabel(durationHours),
+        durationLabel: exactExpIso
+          ? `محدد حتى ${new Date(exactExpIso).toLocaleDateString()}`
+          : this.getDurationLabel(durationHours),
         maxDevices,
         activeDevicesCount: 0,
         boundUserId: options.boundUserId || null,
-        boundUserEmail: options.boundUserEmail ? options.boundUserEmail.trim().toLowerCase() : null,
+        boundUserEmail: cleanBoundEmail,
         createdAt: now,
         createdBy,
         updatedAt: now,
-        exactExpiration: options.exactExpiration || null,
-        expiresAt,
+        exactExpiration: exactExpIso,
+        expiresAt: exactExpIso,
       };
 
-      await dbService.saveActivationCode(record, options.firebaseIdToken);
+      const saveRes = await dbService.saveActivationCode(
+        record,
+        options.firebaseIdToken,
+        undefined,
+        true
+      );
+
+      if (!saveRes.ok || !saveRes.cloudSynced) {
+        // Roll back previously persisted batch items on failure so partial orphans don't leak
+        for (const prev of createdCodes) {
+          await dbService.deleteActivationCode(prev.id, options.firebaseIdToken).catch(() => false);
+        }
+        if (saveRes.permissionDenied) {
+          throw new ActivationServiceError(
+            'AUTH_ERROR',
+            saveRes.error || 'حساب Google الحالي غير مخول للكتابة في قاعدة الأكواد.',
+            403
+          );
+        }
+        throw new ActivationServiceError(
+          'DATABASE_ERROR',
+          saveRes.error || 'فشل حفظ كود التفعيل في قاعدة البيانات المشتركة. لم يتم إصدار الكود.',
+          500
+        );
+      }
+
       createdCodes.push(record);
     }
 
@@ -127,8 +196,8 @@ export class ActivationManager {
           count: createdCodes.length,
           durationHours,
           maxDevices,
-          exactExpiration: options.exactExpiration || null,
-          boundUserEmail: options.boundUserEmail || null,
+          exactExpiration: exactExpIso,
+          boundUserEmail: cleanBoundEmail,
         },
         ipAddress: 'internal',
       },
@@ -252,21 +321,27 @@ export class ActivationManager {
 
     // 2. Look up previously activated license bound to this Google user
     let code: ActivationCodeRecord | null = null;
-    if (user.activeCode && user.activeCode !== '••••••••') {
+    if (user.activeActivationId === 'code_master_sbaa0000') {
+      code = dbService.ensureMasterCode();
+    }
+    if (!code && user.activeCode && user.activeCode !== '••••••••') {
       code = await dbService.getActivationCode(user.activeCode, idToken);
     }
     if (!code && user.activeActivationId) {
       code = await dbService.getActivationCode(user.activeActivationId, idToken);
     }
     if (!code) {
-      const allCodes = await dbService.getAllActivationCodes();
+      const cachedCodes = await dbService.getAllActivationCodes();
       code =
-        allCodes.find(
+        cachedCodes.find(
           (c) =>
             c.status === 'ACTIVE' &&
             (c.boundUserId === user!.uid ||
               (c.boundUserEmail && cleanEmail && c.boundUserEmail.toLowerCase() === cleanEmail))
         ) || null;
+      if (code && idToken && code.id !== 'code_master_sbaa0000') {
+        code = await dbService.getActivationCode(code.code, idToken);
+      }
     }
 
     if (!code) {
@@ -462,6 +537,7 @@ export class ActivationManager {
       deviceToken: deviceToken!,
       deviceId: matchedDevice.id,
       codeId: code.id,
+      code: isUnlimitedCode ? '••••••••' : code.code,
       expiresAt: isUnlimitedCode
         ? new Date(Date.now() + 100 * 365 * 24 * 60 * 60 * 1000).toISOString()
         : (code.expiresAt || new Date(Date.now() + Math.max(code.durationHours || 24, 1) * 60 * 60 * 1000).toISOString()),
@@ -522,7 +598,7 @@ export class ActivationManager {
   }
 
   /**
-   * User activates a code atomically with device limit validation and Google account binding
+   * User activates a code atomically with device limit validation, idempotency, and Google account binding
    */
   public async activateCode(params: {
     userId: string;
@@ -536,6 +612,7 @@ export class ActivationManager {
     firebaseIdToken?: string;
   }): Promise<{
     success: boolean;
+    alreadyActivated?: boolean;
     sessionToken?: string;
     deviceToken?: string;
     adminToken?: string;
@@ -549,8 +626,9 @@ export class ActivationManager {
     maxDevices?: number;
     activeDevicesCount?: number;
     retryAfterSeconds?: number;
+    message?: string;
     error?: string;
-    errorCode?: string;
+    errorCode?: ActivationErrorCode;
   }> {
     const {
       userId,
@@ -564,24 +642,39 @@ export class ActivationManager {
       firebaseIdToken,
     } = params;
 
-    if (!rawCode || typeof rawCode !== 'string') {
-      return { success: false, error: 'Activation code is required.', errorCode: 'INVALID_INPUT' };
+    if (!rawCode || typeof rawCode !== 'string' || !rawCode.trim()) {
+      return { success: false, error: 'يرجى إدخال كود التفعيل.', errorCode: 'INVALID_INPUT' };
     }
 
-    if (!userId || !userEmail || userEmail === 'trader@sabaa.quant' || userEmail === 'user@sabaa.trader') {
+    if (
+      !userId ||
+      !userEmail ||
+      !firebaseIdToken ||
+      userEmail === 'trader@sabaa.quant' ||
+      userEmail === 'user@sabaa.trader'
+    ) {
       return {
         success: false,
         error: 'يرجى تسجيل الدخول بحساب Google أولاً قبل إدخال كود التفعيل.',
-        errorCode: 'GOOGLE_AUTH_REQUIRED',
+        errorCode: 'AUTH_ERROR',
       };
     }
 
     const norm = normalizeActivationCode(rawCode);
     const isMasterAdmin = norm.isMasterAdmin;
-    const cleanCode = isMasterAdmin ? 'SBAA0000' : (norm.formatted || norm.cleaned);
+    if (!isMasterAdmin && !norm.isValidFormat) {
+      return {
+        success: false,
+        error: 'الكود غير موجود أو صيغة الكود غير صحيحة. يرجى التحقق من الكود الصادر من غرفة المدير.',
+        errorCode: 'CODE_NOT_FOUND',
+      };
+    }
 
+    const cleanCode = isMasterAdmin ? 'SBAA0000' : (norm.formatted || norm.cleaned);
     const rateKey = `${ipAddress}_${userId}`;
-    const rateStatus = !isMasterAdmin ? this.checkActivationRateLimit(rateKey) : { limited: false, retryAfterSeconds: 0 };
+    const rateStatus = !isMasterAdmin
+      ? this.checkActivationRateLimit(rateKey)
+      : { limited: false, retryAfterSeconds: 0 };
     if (rateStatus.limited) {
       return {
         success: false,
@@ -597,31 +690,43 @@ export class ActivationManager {
         return {
           success: false,
           error: 'تم تعطيل حساب Google هذا بواسطة المشرف.',
-          errorCode: 'USER_DISABLED',
+          errorCode: 'AUTH_ERROR',
         };
       }
 
       const resolved = await dbService.resolveActivationCode(cleanCode, firebaseIdToken);
-      let codeRecord = resolved.record;
+      let sourceCodeRecord = resolved.record;
 
       if (isMasterAdmin) {
-        codeRecord = dbService.ensureMasterCode();
+        sourceCodeRecord = dbService.ensureMasterCode();
       }
 
-      if (!codeRecord) {
+      if (!isMasterAdmin && resolved.databaseError) {
+        return {
+          success: false,
+          error: 'تعذر الاتصال بقاعدة البيانات للتحقق من الكود. يرجى المحاولة مرة أخرى.',
+          errorCode: 'DATABASE_ERROR',
+        };
+      }
+
+      if (!sourceCodeRecord) {
         if (resolved.permissionDenied) {
           await dbService.addAuditLog(
             {
               action: 'ACTIVATION_REJECTED_ALREADY_USED',
               actor: `user:${userEmail || userId}`,
-              details: { reason: 'Cloud code already claimed or bound to another account', code: cleanCode, ip: ipAddress },
+              details: {
+                reason: 'Cloud code already bound to another Google account',
+                code: cleanCode,
+                ip: ipAddress,
+              },
               ipAddress,
             },
             firebaseIdToken
           );
           return {
             success: false,
-            error: 'تم الاستخدام — تم استخدام هذا الكود مسبقاً أو أنه مخصص لحساب آخر ولا يمكن إعادة استخدامه.',
+            error: 'هذا الكود مستخدم بالفعل من حساب آخر ولا يمكن إعادة استخدامه.',
             errorCode: 'CODE_ALREADY_USED',
           };
         }
@@ -630,22 +735,52 @@ export class ActivationManager {
           {
             action: 'ACTIVATION_FAILED',
             actor: `user:${userEmail || userId}`,
-            details: { reason: 'Code not found', code: cleanCode, ip: ipAddress },
+            details: { reason: 'Code not found in database', code: cleanCode, ip: ipAddress },
             ipAddress,
           },
           firebaseIdToken
         );
         return {
           success: false,
-          error: 'كود التفعيل الذي أدخلته غير صالح. يرجى التأكد من الكود الصادر من غرفة المدير والمحاولة مجدداً.',
-          errorCode: 'CODE_INVALID',
+          error: 'الكود غير موجود في قاعدة البيانات. يرجى التأكد من الكود الصادر من غرفة المدير والمحاولة مجدداً.',
+          errorCode: 'CODE_NOT_FOUND',
         };
       }
 
+      const codeRecord: ActivationCodeRecord = { ...sourceCodeRecord };
       const now = new Date();
+      const nowIso = now.toISOString();
       let finalExpiresAt: string | null = null;
+      let alreadyOwnedActiveBySameUser = false;
 
       if (!isMasterAdmin) {
+        // 1. Check other-account ownership BEFORE expiration/other checks
+        if (codeRecord.boundUserId && codeRecord.boundUserId !== userId) {
+          await dbService.addAuditLog(
+            {
+              action: 'ACTIVATION_REJECTED_ALREADY_USED',
+              actor: `user:${userEmail}`,
+              details: { reason: 'Code bound to different user', code: codeRecord.code, ip: ipAddress },
+              ipAddress,
+            },
+            firebaseIdToken
+          );
+          return {
+            success: false,
+            error: 'هذا الكود مستخدم بالفعل من حساب آخر ولا يمكن إعادة استخدامه.',
+            errorCode: 'CODE_ALREADY_USED',
+          };
+        }
+
+        if (codeRecord.boundUserEmail && codeRecord.boundUserEmail.toLowerCase() !== userEmail.toLowerCase()) {
+          return {
+            success: false,
+            error: `هذا الكود مخصص حصرياً لحساب آخر (${codeRecord.boundUserEmail}).`,
+            errorCode: 'CODE_ALREADY_USED',
+          };
+        }
+
+        // 2. Check revoked / disabled
         if (codeRecord.status === 'REVOKED') {
           return {
             success: false,
@@ -656,41 +791,41 @@ export class ActivationManager {
         if (codeRecord.status === 'DISABLED') {
           return {
             success: false,
-            error: 'كود التفعيل هذا معطل حالياً من قِبل المدير.',
-            errorCode: 'CODE_DISABLED',
+            error: 'تم إيقاف كود التفعيل هذا من قِبل المدير.',
+            errorCode: 'CODE_REVOKED',
           };
         }
 
-        // Strict expiry check before reuse check
+        // 3. Check expiration cleanly -> CODE_EXPIRED
         const expiredByDate =
           codeRecord.status === 'EXPIRED' ||
           (codeRecord.expiresAt && new Date(codeRecord.expiresAt).getTime() <= now.getTime()) ||
           (codeRecord.exactExpiration && new Date(codeRecord.exactExpiration).getTime() <= now.getTime());
 
         if (expiredByDate) {
-          await this.expireCodeAndSessions(codeRecord, now.toISOString(), firebaseIdToken);
+          await this.expireCodeAndSessions(codeRecord, nowIso, firebaseIdToken);
           await dbService.addAuditLog(
             {
-              action: 'ACTIVATION_REJECTED_ALREADY_USED',
+              action: 'ACTIVATION_REJECTED_EXPIRED',
               actor: `user:${userEmail}`,
-              details: { reason: 'Code already used and expired', code: codeRecord.code, ip: ipAddress },
+              details: { reason: 'Code expired', code: codeRecord.code, ip: ipAddress },
               ipAddress,
             },
             firebaseIdToken
           );
           return {
             success: false,
-            error: 'تم الاستخدام — تم استخدام هذا الكود مسبقاً وانتهت صلاحيته. لا يمكن إعادة استخدام الكود، يرجى طلب كود جديد من غرفة المدير.',
-            errorCode: 'CODE_ALREADY_USED',
+            error: 'انتهت صلاحية كود التفعيل هذا. يرجى طلب كود جديد من غرفة المدير.',
+            errorCode: 'CODE_EXPIRED',
           };
         }
 
-        const alreadyOwnedActiveBySameUser =
+        // 4. Determine same-user idempotency vs non-unused rejection
+        alreadyOwnedActiveBySameUser =
           codeRecord.status === 'ACTIVE' &&
           codeRecord.boundUserId === userId &&
           (!codeRecord.expiresAt || new Date(codeRecord.expiresAt).getTime() > now.getTime());
 
-        // Enforce strict one-time redemption for other users, while staying idempotent for the SAME owner
         if (!alreadyOwnedActiveBySameUser && (codeRecord.status !== 'UNUSED' || Boolean(codeRecord.activatedAt))) {
           await dbService.addAuditLog(
             {
@@ -700,7 +835,6 @@ export class ActivationManager {
                 reason: 'Code already redeemed',
                 code: codeRecord.code,
                 status: codeRecord.status,
-                boundTo: codeRecord.boundUserEmail,
                 ip: ipAddress,
               },
               ipAddress,
@@ -709,30 +843,8 @@ export class ActivationManager {
           );
           return {
             success: false,
-            error: 'تم الاستخدام — تم استخدام هذا الكود مسبقاً ولا يمكن إعادة استخدامه مرة أخرى.',
+            error: 'هذا الكود مستخدم بالفعل من حساب آخر ولا يمكن إعادة استخدامه.',
             errorCode: 'CODE_ALREADY_USED',
-          };
-        }
-
-        if (codeRecord.boundUserId && codeRecord.boundUserId !== userId) {
-          await dbService.addAuditLog({
-            action: 'ACTIVATION_FAILED',
-            actor: `user:${userEmail}`,
-            details: { reason: 'Code bound to different user', boundTo: codeRecord.boundUserEmail, ip: ipAddress },
-            ipAddress,
-          });
-          return {
-            success: false,
-            error: `هذا الكود مخصص مسبقاً لحساب Google آخر (${codeRecord.boundUserEmail || 'حساب مختلف'}).`,
-            errorCode: 'CODE_BOUND_TO_OTHER',
-          };
-        }
-
-        if (codeRecord.boundUserEmail && codeRecord.boundUserEmail.toLowerCase() !== userEmail.toLowerCase()) {
-          return {
-            success: false,
-            error: `تم إصدار هذا الكود حصرياً لحساب ${codeRecord.boundUserEmail}.`,
-            errorCode: 'CODE_EMAIL_MISMATCH',
           };
         }
 
@@ -758,17 +870,22 @@ export class ActivationManager {
         finalExpiresAt = null;
       }
 
-      const fingerprint = deviceFingerprint || crypto.createHash('sha256').update(userAgent || 'web').digest('hex').substring(0, 32);
+      const fingerprint =
+        deviceFingerprint ||
+        crypto.createHash('sha256').update(userAgent || 'web').digest('hex').substring(0, 32);
       const existingDevices = await dbService.getDevicesByUserAndCode(userId, codeRecord.id, firebaseIdToken);
 
-      let matchedDevice = existingDevices.find((d) => d.fingerprint === fingerprint && d.status === 'ACTIVE');
+      const matchedDevice = existingDevices.find((d) => d.fingerprint === fingerprint && d.status === 'ACTIVE');
       let deviceToken: string;
+      let targetDevice: DeviceRecord;
 
       if (matchedDevice) {
-        matchedDevice.lastActiveAt = now.toISOString();
-        matchedDevice.ipAddress = ipAddress;
-        if (userAgent) matchedDevice.userAgent = userAgent;
-        await dbService.saveDevice(matchedDevice, firebaseIdToken);
+        targetDevice = {
+          ...matchedDevice,
+          lastActiveAt: nowIso,
+          ipAddress,
+          userAgent: userAgent || matchedDevice.userAgent,
+        };
         deviceToken = matchedDevice.deviceToken;
       } else {
         const activeCount = existingDevices.length;
@@ -799,10 +916,25 @@ export class ActivationManager {
 
         deviceToken = `dev_${crypto.randomBytes(32).toString('hex')}`;
         const deviceId = `device_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-        const os = (userAgent || '').includes('Android') ? 'Android' : (userAgent || '').includes('iPhone') ? 'iOS' : (userAgent || '').includes('Windows') ? 'Windows' : (userAgent || '').includes('Mac') ? 'macOS' : 'Web Browser';
-        const browser = (userAgent || '').includes('Chrome') ? 'Chrome' : (userAgent || '').includes('Safari') ? 'Safari' : (userAgent || '').includes('Firefox') ? 'Firefox' : 'Browser';
+        const ua = userAgent || '';
+        const os = ua.includes('Android')
+          ? 'Android'
+          : ua.includes('iPhone')
+          ? 'iOS'
+          : ua.includes('Windows')
+          ? 'Windows'
+          : ua.includes('Mac')
+          ? 'macOS'
+          : 'Web Browser';
+        const browser = ua.includes('Chrome')
+          ? 'Chrome'
+          : ua.includes('Safari')
+          ? 'Safari'
+          : ua.includes('Firefox')
+          ? 'Firefox'
+          : 'Browser';
 
-        const newDevice: DeviceRecord = {
+        targetDevice = {
           id: deviceId,
           deviceId,
           userId,
@@ -811,17 +943,15 @@ export class ActivationManager {
           code: codeRecord.code,
           deviceToken,
           fingerprint,
-          userAgent: userAgent || 'Web Client',
+          userAgent: ua || 'Web Client',
           ipAddress,
           os,
           browser,
           status: 'ACTIVE',
-          createdAt: now.toISOString(),
-          lastActiveAt: now.toISOString(),
+          createdAt: nowIso,
+          lastActiveAt: nowIso,
         };
-
-        await dbService.saveDevice(newDevice, firebaseIdToken);
-        existingDevices.push(newDevice);
+        existingDevices.push(targetDevice);
       }
 
       codeRecord.status = 'ACTIVE';
@@ -831,89 +961,151 @@ export class ActivationManager {
         codeRecord.expiresAt = finalExpiresAt;
         codeRecord.activeDevicesCount = existingDevices.filter((d) => d.status === 'ACTIVE').length;
       } else {
-        // Keep SBAA0000 unbound so anyone can use it with unlimited duration
         codeRecord.boundUserId = null;
         codeRecord.boundUserEmail = null;
         codeRecord.expiresAt = null;
         const allMasterDevices = await dbService.getDevicesByCode(codeRecord.id);
         codeRecord.activeDevicesCount = allMasterDevices.filter((d) => d.status === 'ACTIVE').length;
       }
-      codeRecord.activatedAt = codeRecord.activatedAt || now.toISOString();
-      codeRecord.lastUsageAt = now.toISOString();
-      codeRecord.updatedAt = now.toISOString();
+      codeRecord.activatedAt = codeRecord.activatedAt || nowIso;
+      codeRecord.lastUsageAt = nowIso;
+      codeRecord.updatedAt = nowIso;
 
-      const codeSaveRes = await dbService.saveActivationCode(
-        codeRecord,
-        firebaseIdToken,
-        !isMasterAdmin ? resolved.updateTime : undefined
-      );
-
-      if (!codeSaveRes.ok && codeSaveRes.conflict) {
-        return {
-          success: false,
-          error: 'تم الاستخدام — تم تفعيل هذا الكود للتو على جهاز آخر ولا يمكن إعادة استخدامه.',
-          errorCode: 'CODE_ALREADY_USED',
-        };
-      }
-
-      let userRecord = existingUser;
       const resolvedName = (displayName || userEmail.split('@')[0] || 'Trader').trim();
-      if (!userRecord) {
-        userRecord = {
-          uid: userId,
-          email: userEmail.toLowerCase(),
-          displayName: resolvedName,
-          ...(photoURL ? { photoURL } : {}),
-          role: 'trader',
-          status: 'ACTIVE',
-          activeActivationId: codeRecord.id,
-          activeExpiresAt: finalExpiresAt,
-          activeCode: codeRecord.code,
-          createdAt: now.toISOString(),
-          updatedAt: now.toISOString(),
-          lastLoginAt: now.toISOString(),
-        };
-      } else {
-        userRecord.email = userEmail.toLowerCase();
-        if (displayName) userRecord.displayName = resolvedName;
-        if (photoURL) userRecord.photoURL = photoURL;
-        userRecord.status = 'ACTIVE';
-        userRecord.activeActivationId = codeRecord.id;
-        userRecord.activeExpiresAt = finalExpiresAt;
-        userRecord.activeCode = codeRecord.code;
-        userRecord.updatedAt = now.toISOString();
-        userRecord.lastLoginAt = now.toISOString();
-      }
-      await dbService.saveUser(userRecord, firebaseIdToken);
+      const userRecord: UserRecord = existingUser
+        ? {
+            ...existingUser,
+            email: userEmail.toLowerCase(),
+            displayName: displayName ? resolvedName : existingUser.displayName,
+            ...(photoURL ? { photoURL } : {}),
+            status: 'ACTIVE',
+            activeActivationId: codeRecord.id,
+            activeExpiresAt: finalExpiresAt,
+            activeCode: isMasterAdmin ? '••••••••' : codeRecord.code,
+            updatedAt: nowIso,
+            lastLoginAt: nowIso,
+          }
+        : {
+            uid: userId,
+            email: userEmail.toLowerCase(),
+            displayName: resolvedName,
+            ...(photoURL ? { photoURL } : {}),
+            role: 'trader',
+            status: 'ACTIVE',
+            activeActivationId: codeRecord.id,
+            activeExpiresAt: finalExpiresAt,
+            activeCode: isMasterAdmin ? '••••••••' : codeRecord.code,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            lastLoginAt: nowIso,
+          };
 
       const existingActiveSession = (await dbService.getSessionsByUser(userId, firebaseIdToken)).find(
         (s) =>
           s.status === 'ACTIVE' &&
-          s.codeId === codeRecord!.id &&
+          s.codeId === codeRecord.id &&
           s.deviceToken === deviceToken &&
           (isMasterAdmin || !s.expiresAt || new Date(s.expiresAt).getTime() > now.getTime())
       );
 
       let sessionToken: string;
+      let sessionToCreate: UserSessionRecord | undefined;
+
       if (existingActiveSession) {
         sessionToken = existingActiveSession.sessionToken;
+        if (alreadyOwnedActiveBySameUser && matchedDevice) {
+          // Idempotent fast-path: refresh user record if needed, never re-consume or overwrite activation
+          if (userRecord.activeActivationId !== existingUser?.activeActivationId) {
+            const uSave = await dbService.saveUser(userRecord, firebaseIdToken);
+            if (!uSave.ok) {
+              return {
+                success: false,
+                error: uSave.error || 'تعذر مزامنة بيانات الاشتراك مع قاعدة البيانات.',
+                errorCode: uSave.permissionDenied ? 'AUTH_ERROR' : 'DATABASE_ERROR',
+              };
+            }
+          }
+        } else {
+          const txRes = await dbService.persistActivationAtomicTransaction({
+            idToken: firebaseIdToken,
+            codeRecord,
+            codeUpdateTime: !isMasterAdmin ? resolved.updateTime : undefined,
+            isMasterAdmin,
+            deviceRecord: targetDevice,
+            userRecord,
+          });
+          if (!txRes.ok) {
+            if (txRes.conflict) {
+              return {
+                success: false,
+                error: 'تم تفعيل هذا الكود للتو على حساب آخر ولا يمكن إعادة استخدامه.',
+                errorCode: 'CODE_ALREADY_USED',
+              };
+            }
+            if (txRes.permissionDenied) {
+              return {
+                success: false,
+                error: txRes.error || 'تعذر التحقق من صلاحيات الحساب في قاعدة البيانات.',
+                errorCode: 'AUTH_ERROR',
+              };
+            }
+            return {
+              success: false,
+              error: txRes.error || 'فشل حفظ التفعيل في قاعدة البيانات. لم يتم استهلاك الكود، يرجى المحاولة مجدداً.',
+              errorCode: 'DATABASE_ERROR',
+            };
+          }
+        }
       } else {
         sessionToken = `sess_${crypto.randomBytes(32).toString('hex')}`;
-        const sessionExpiresAt = finalExpiresAt || new Date(now.getTime() + 100 * 365 * 24 * 60 * 60 * 1000).toISOString();
-        const sessionRecord: UserSessionRecord = {
+        const sessionExpiresAt =
+          finalExpiresAt || new Date(now.getTime() + 100 * 365 * 24 * 60 * 60 * 1000).toISOString();
+        sessionToCreate = {
           id: sessionToken,
           sessionToken,
           userId,
           userEmail: userRecord.email,
           deviceToken,
-          deviceId: matchedDevice ? matchedDevice.id : deviceToken,
+          deviceId: targetDevice.id,
           codeId: codeRecord.id,
+          code: isMasterAdmin ? '••••••••' : codeRecord.code,
           expiresAt: sessionExpiresAt,
           status: 'ACTIVE',
-          createdAt: now.toISOString(),
-          lastSeenAt: now.toISOString(),
+          createdAt: nowIso,
+          lastSeenAt: nowIso,
         };
-        await dbService.saveSession(sessionRecord, firebaseIdToken);
+
+        const txRes = await dbService.persistActivationAtomicTransaction({
+          idToken: firebaseIdToken,
+          codeRecord,
+          codeUpdateTime: !isMasterAdmin ? resolved.updateTime : undefined,
+          isMasterAdmin,
+          deviceRecord: targetDevice,
+          userRecord,
+          sessionRecord: sessionToCreate,
+        });
+
+        if (!txRes.ok) {
+          if (txRes.conflict) {
+            return {
+              success: false,
+              error: 'تم تفعيل هذا الكود للتو على حساب آخر ولا يمكن إعادة استخدامه.',
+              errorCode: 'CODE_ALREADY_USED',
+            };
+          }
+          if (txRes.permissionDenied) {
+            return {
+              success: false,
+              error: txRes.error || 'تعذر التحقق من صلاحيات الحساب في قاعدة البيانات.',
+              errorCode: 'AUTH_ERROR',
+            };
+          }
+          return {
+            success: false,
+            error: txRes.error || 'فشل حفظ التفعيل في قاعدة البيانات. لم يتم استهلاك الكود، يرجى المحاولة مجدداً.',
+            errorCode: 'DATABASE_ERROR',
+          };
+        }
       }
 
       let adminToken: string | undefined;
@@ -923,11 +1115,12 @@ export class ActivationManager {
 
       await dbService.addAuditLog(
         {
-          action: 'USER_ACTIVATION_SUCCESS',
+          action: alreadyOwnedActiveBySameUser ? 'USER_ACTIVATION_IDEMPOTENT_RESTORE' : 'USER_ACTIVATION_SUCCESS',
           actor: `user:${userRecord.email}`,
           details: {
             code: codeRecord.code,
             isUnlimitedLifetime: isMasterAdmin,
+            alreadyActivated: alreadyOwnedActiveBySameUser,
             role: userRecord.role,
             durationHours: codeRecord.durationHours,
             expiresAt: finalExpiresAt,
@@ -944,6 +1137,11 @@ export class ActivationManager {
 
       return {
         success: true,
+        alreadyActivated: alreadyOwnedActiveBySameUser,
+        errorCode: alreadyOwnedActiveBySameUser ? 'CODE_ALREADY_ACTIVATED' : undefined,
+        message: alreadyOwnedActiveBySameUser
+          ? 'الكود مفعّل بالفعل لهذا الحساب؛ تم استعادة اشتراكك الحالي بنجاح.'
+          : 'تم تفعيل الكود وربطه بحسابك بنجاح.',
         sessionToken,
         deviceToken,
         adminToken,
@@ -1139,17 +1337,46 @@ export class ActivationManager {
       };
     }
 
-    let code = await dbService.getActivationCode(session.codeId, firebaseIdToken);
+    let code: ActivationCodeRecord | null = null;
+    if (session.codeId === 'code_master_sbaa0000') {
+      code = dbService.ensureMasterCode();
+    } else if (session.code && session.code !== '••••••••') {
+      const resolved = await dbService.resolveActivationCode(session.code, firebaseIdToken);
+      if (resolved.databaseError) {
+        return {
+          valid: false,
+          state: 'NEEDS_ACTIVATION',
+          serverTime: nowIso,
+          error: 'تعذر التحقق من قاعدة البيانات مؤقتاً. يرجى إعادة المحاولة.',
+          errorCode: 'DATABASE_ERROR',
+        };
+      }
+      code = resolved.record;
+    }
+    if (!code && session.codeId) {
+      const resolved = await dbService.resolveActivationCode(session.codeId, firebaseIdToken);
+      if (resolved.databaseError) {
+        return {
+          valid: false,
+          state: 'NEEDS_ACTIVATION',
+          serverTime: nowIso,
+          error: 'تعذر التحقق من قاعدة البيانات مؤقتاً.',
+          errorCode: 'DATABASE_ERROR',
+        };
+      }
+      code = resolved.record;
+    }
     if (!code && user.activeCode && user.activeCode !== '••••••••') {
-      code = await dbService.getActivationCode(user.activeCode, firebaseIdToken);
+      const resolved = await dbService.resolveActivationCode(user.activeCode, firebaseIdToken);
+      code = resolved.record;
     }
     if (!code) {
       return {
         valid: false,
         state: 'REVOKED',
         serverTime: nowIso,
-        error: 'Activation code not found or deleted',
-        errorCode: 'CODE_INACTIVE',
+        error: 'الكود غير موجود في قاعدة البيانات أو تم حذفه.',
+        errorCode: 'CODE_NOT_FOUND',
       };
     }
 
@@ -1279,7 +1506,14 @@ export class ActivationManager {
     code.revokedAt = new Date().toISOString();
     code.revocationReason = reason;
     code.updatedAt = new Date().toISOString();
-    await dbService.saveActivationCode(code, firebaseIdToken);
+    const saveRes = await dbService.saveActivationCode(code, firebaseIdToken, undefined, Boolean(firebaseIdToken));
+    if (!saveRes.ok) {
+      throw new ActivationServiceError(
+        saveRes.permissionDenied ? 'AUTH_ERROR' : 'DATABASE_ERROR',
+        saveRes.error || 'فشل تحديث حالة الكود في قاعدة البيانات.',
+        saveRes.permissionDenied ? 403 : 500
+      );
+    }
 
     await dbService.invalidateCodeSessions(code.id, firebaseIdToken);
     if (code.boundUserId) {
@@ -1333,7 +1567,14 @@ export class ActivationManager {
     }
 
     code.updatedAt = new Date().toISOString();
-    await dbService.saveActivationCode(code, firebaseIdToken);
+    const saveRes = await dbService.saveActivationCode(code, firebaseIdToken, undefined, Boolean(firebaseIdToken));
+    if (!saveRes.ok) {
+      throw new ActivationServiceError(
+        saveRes.permissionDenied ? 'AUTH_ERROR' : 'DATABASE_ERROR',
+        saveRes.error || 'فشل تحديث حالة الكود في قاعدة البيانات.',
+        saveRes.permissionDenied ? 403 : 500
+      );
+    }
 
     await dbService.addAuditLog(
       {
@@ -1391,7 +1632,14 @@ export class ActivationManager {
       code.expiresAt = code.exactExpiration ? new Date(code.exactExpiration).toISOString() : null;
     }
     code.updatedAt = new Date().toISOString();
-    await dbService.saveActivationCode(code, firebaseIdToken);
+    const saveRes = await dbService.saveActivationCode(code, firebaseIdToken, undefined, Boolean(firebaseIdToken));
+    if (!saveRes.ok) {
+      throw new ActivationServiceError(
+        saveRes.permissionDenied ? 'AUTH_ERROR' : 'DATABASE_ERROR',
+        saveRes.error || 'فشل حفظ فك الارتباط في قاعدة البيانات.',
+        saveRes.permissionDenied ? 403 : 500
+      );
+    }
 
     await dbService.addAuditLog(
       {
@@ -1429,7 +1677,17 @@ export class ActivationManager {
       }
     }
 
-    await dbService.deleteActivationCode(code.id, firebaseIdToken);
+    const delRes = await dbService.deleteActivationCodeWithStatus(code.id, firebaseIdToken);
+    if (!delRes.ok) {
+      if (delRes.notFound) {
+        return { success: false, error: 'Activation code not found.' };
+      }
+      throw new ActivationServiceError(
+        delRes.permissionDenied ? 'AUTH_ERROR' : 'DATABASE_ERROR',
+        delRes.error || 'تعذر حذف الكود من قاعدة البيانات السحابية.',
+        delRes.permissionDenied ? 403 : 500
+      );
+    }
 
     await dbService.addAuditLog(
       {
@@ -1469,7 +1727,14 @@ export class ActivationManager {
       code.status = 'ACTIVE';
     }
     code.updatedAt = new Date().toISOString();
-    await dbService.saveActivationCode(code, firebaseIdToken);
+    const saveRes = await dbService.saveActivationCode(code, firebaseIdToken, undefined, Boolean(firebaseIdToken));
+    if (!saveRes.ok) {
+      throw new ActivationServiceError(
+        saveRes.permissionDenied ? 'AUTH_ERROR' : 'DATABASE_ERROR',
+        saveRes.error || 'فشل تمديد الكود في قاعدة البيانات.',
+        saveRes.permissionDenied ? 403 : 500
+      );
+    }
 
     if (code.boundUserId) {
       const user = await dbService.getUser(code.boundUserId, firebaseIdToken);
@@ -1510,7 +1775,14 @@ export class ActivationManager {
 
     code.maxDevices = Math.max(1, newLimit);
     code.updatedAt = new Date().toISOString();
-    await dbService.saveActivationCode(code, firebaseIdToken);
+    const saveRes = await dbService.saveActivationCode(code, firebaseIdToken, undefined, Boolean(firebaseIdToken));
+    if (!saveRes.ok) {
+      throw new ActivationServiceError(
+        saveRes.permissionDenied ? 'AUTH_ERROR' : 'DATABASE_ERROR',
+        saveRes.error || 'فشل تحديث حد الأجهزة في قاعدة البيانات.',
+        saveRes.permissionDenied ? 403 : 500
+      );
+    }
 
     await dbService.addAuditLog(
       {
@@ -1539,13 +1811,27 @@ export class ActivationManager {
     device.revokedAt = new Date().toISOString();
     device.revokedBy = adminUser;
     device.revocationReason = reason;
-    await dbService.saveDevice(device, firebaseIdToken);
+    const devSaveRes = await dbService.saveDevice(device, firebaseIdToken);
+    if (firebaseIdToken && !devSaveRes.ok && devSaveRes.permissionDenied) {
+      throw new ActivationServiceError(
+        'AUTH_ERROR',
+        devSaveRes.error || 'حساب Google الحالي غير مخول لتعديل الأجهزة.',
+        403
+      );
+    }
 
     const code = await dbService.getActivationCode(device.codeId, firebaseIdToken);
     if (code) {
       const activeDevices = await dbService.getDevicesByCode(code.id, firebaseIdToken);
       code.activeDevicesCount = activeDevices.filter((d) => d.status === 'ACTIVE').length;
-      await dbService.saveActivationCode(code, firebaseIdToken);
+      const codeSaveRes = await dbService.saveActivationCode(code, firebaseIdToken, undefined, Boolean(firebaseIdToken));
+      if (!codeSaveRes.ok) {
+        throw new ActivationServiceError(
+          codeSaveRes.permissionDenied ? 'AUTH_ERROR' : 'DATABASE_ERROR',
+          codeSaveRes.error || 'تعذر تحديث عداد الأجهزة في قاعدة البيانات.',
+          codeSaveRes.permissionDenied ? 403 : 500
+        );
+      }
     }
 
     await dbService.addAuditLog(
@@ -1572,7 +1858,14 @@ export class ActivationManager {
 
     user.status = active ? 'ACTIVE' : 'DISABLED';
     user.updatedAt = new Date().toISOString();
-    await dbService.saveUser(user, firebaseIdToken);
+    const userSaveRes = await dbService.saveUser(user, firebaseIdToken);
+    if (firebaseIdToken && !userSaveRes.ok) {
+      throw new ActivationServiceError(
+        userSaveRes.permissionDenied ? 'AUTH_ERROR' : 'DATABASE_ERROR',
+        userSaveRes.error || 'تعذر تحديث حالة المستخدم في قاعدة البيانات.',
+        userSaveRes.permissionDenied ? 403 : 500
+      );
+    }
 
     if (!active) {
       await dbService.invalidateUserSessions(userId, firebaseIdToken);

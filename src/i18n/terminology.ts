@@ -56,8 +56,14 @@ export const TECHNICAL_TERMINOLOGY: Record<string, TermTranslation> = {
   'Nicolas Darvas Box Strategy': { en: 'Nicolas Darvas Box Strategy', ar: 'استراتيجية صناديق نيكولاس دارفاس', ru: 'Стратегия коробок Николаса Дарваса' },
   'Multi-Timeframe Confluence': { en: 'Multi-Timeframe Confluence', ar: 'التوافق متعدد الأطر الزمنية', ru: 'Мультитаймфрейм конфлюэнция' },
   'Multi-Strategy Confluence': { en: 'Multi-Strategy Confluence', ar: 'التوافق متعدد الاستراتيجيات', ru: 'Мультистратегическая конфлюэнция' },
+  'SuperTrend ATR Filter': { en: 'SuperTrend ATR Filter', ar: 'فلتر سوبرترند (SuperTrend ATR)', ru: 'Фильтр SuperTrend ATR' },
+  'Volume Flow Analysis': { en: 'Volume Flow Analysis', ar: 'تحليل تدفق السيولة والحجم', ru: 'Анализ потока объёма' },
+  'TREND FOLLOWING PRO (Python Engine)': { en: 'TREND FOLLOWING PRO (Python Engine)', ar: 'نظام تتبع الاتجاه الاحترافي (محرك بايثون)', ru: 'TREND FOLLOWING PRO (Python-движок)' },
+  'Richard Dennis Turtle Trading Pro': { en: 'Richard Dennis Turtle Trading Pro', ar: 'نظام السلاحف الاحترافي (ريتشارد دينيس)', ru: 'Черепаховая система Ричарда Денниса Pro' },
+  'Paul Tudor Jones PRO System': { en: 'Paul Tudor Jones PRO System', ar: 'نظام بول تيودور جونز الاحترافي (PTJ PRO)', ru: 'Система Пола Тюдора Джонса PRO' },
 
   // Strategy Categories
+  'Structure': { en: 'Structure', ar: 'هيكل السوق', ru: 'Структура' },
   'Oscillator': { en: 'Oscillator', ar: 'مذبذب', ru: 'Осциллятор' },
   'Multi-Timeframe': { en: 'Multi-Timeframe', ar: 'أطر متعددة', ru: 'Мультитаймфрейм' },
   'Price Action': { en: 'Price Action', ar: 'حركة السعر', ru: 'Price Action' },

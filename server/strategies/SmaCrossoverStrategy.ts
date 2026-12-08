@@ -78,17 +78,21 @@ export class SmaCrossoverStrategy {
       };
     }
 
+    const curr = candles[candles.length - 1];
+    const minSpread = currPrice * 0.00004;
+    const maxOverextension = currPrice * 0.006;
+
     const isBullishCross = prevFastSMA <= prevSlowSMA && fastSMA > slowSMA;
     const isBearishCross = prevFastSMA >= prevSlowSMA && fastSMA < slowSMA;
-    const isPriceAboveFast = currPrice > fastSMA;
-    const isPriceBelowFast = currPrice < fastSMA;
-    const isFastAboveSlow = fastSMA > slowSMA;
-    const isFastBelowSlow = fastSMA < slowSMA;
+    const isPriceAboveFast = currPrice > fastSMA && curr.close > curr.open && (currPrice - fastSMA) <= maxOverextension;
+    const isPriceBelowFast = currPrice < fastSMA && curr.close < curr.open && (fastSMA - currPrice) <= maxOverextension;
+    const isFastAboveSlow = (fastSMA - slowSMA) >= minSpread;
+    const isFastBelowSlow = (slowSMA - fastSMA) >= minSpread;
 
     const bullishConditions: StrategyCondition[] = [
       {
         id: 'sma_bull_price',
-        name: `Price (${currPrice.toFixed(5)}) > Fast SMA ${config.fastPeriod} (${fastSMA.toFixed(5)})`,
+        name: `Bullish Price (${currPrice.toFixed(5)}) > Fast SMA ${config.fastPeriod} (${fastSMA.toFixed(5)})`,
         satisfied: isPriceAboveFast,
         weight: 35,
         isMandatory: true,
@@ -111,7 +115,7 @@ export class SmaCrossoverStrategy {
     const bearishConditions: StrategyCondition[] = [
       {
         id: 'sma_bear_price',
-        name: `Price (${currPrice.toFixed(5)}) < Fast SMA ${config.fastPeriod} (${fastSMA.toFixed(5)})`,
+        name: `Bearish Price (${currPrice.toFixed(5)}) < Fast SMA ${config.fastPeriod} (${fastSMA.toFixed(5)})`,
         satisfied: isPriceBelowFast,
         weight: 35,
         isMandatory: true,
@@ -134,7 +138,7 @@ export class SmaCrossoverStrategy {
     const bullishScore = bullishConditions.reduce((acc, c) => acc + (c.satisfied ? c.weight : 0), 0);
     const bearishScore = bearishConditions.reduce((acc, c) => acc + (c.satisfied ? c.weight : 0), 0);
 
-    if ((isBullishCross && isFastAboveSlow && isPriceAboveFast) || (isFastAboveSlow && isPriceAboveFast && bullishScore >= 75)) {
+    if ((isBullishCross && fastSMA > slowSMA && isPriceAboveFast) || (isFastAboveSlow && isPriceAboveFast && bullishScore >= 75)) {
       return {
         strategyId: 'sma_crossover',
         strategyName: 'SMA Crossover',
@@ -157,7 +161,7 @@ export class SmaCrossoverStrategy {
       };
     }
 
-    if ((isBearishCross && isFastBelowSlow && isPriceBelowFast) || (isFastBelowSlow && isPriceBelowFast && bearishScore >= 75)) {
+    if ((isBearishCross && fastSMA < slowSMA && isPriceBelowFast) || (isFastBelowSlow && isPriceBelowFast && bearishScore >= 75)) {
       return {
         strategyId: 'sma_crossover',
         strategyName: 'SMA Crossover',

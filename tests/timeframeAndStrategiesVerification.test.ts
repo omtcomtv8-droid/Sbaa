@@ -185,11 +185,13 @@ describe('Timeframe System & Strategy Engine Comprehensive Verification', () => 
     }
   });
 
-  it('5. Verifies autonomous auto-select strategy routing without conflicts', () => {
-    const autoTrader = new AutoTraderEngine(strategyEngine, poService, undefined, sbaaEngine, undefined, undefined, false);
+  it('5. Verifies autonomous Auto Quant selection requires >=120 closed bars and executes without conflicts', () => {
+    const emptyCb = new CandleBuilder();
+    const emptySe = new StrategyEngine(emptyCb);
+    const emptyAutoTrader = new AutoTraderEngine(emptySe, poService, undefined, undefined, undefined, emptyCb, false);
     const tf = 1800; // 30M
-    autoTrader.setTimeframe(tf);
-    autoTrader.saveSettings({ strategyId: 'auto', minSignalStrength: 75 });
+    emptyAutoTrader.setTimeframe(tf);
+    emptyAutoTrader.saveSettings({ asset: 'GBPUSD_otc', strategyId: 'auto', minSignalStrength: 75 });
 
     const strategyResults: StrategyResult[] = [
       {
@@ -236,11 +238,30 @@ describe('Timeframe System & Strategy Engine Comprehensive Verification', () => 
       strategies: strategyResults,
     };
 
-    const decision = (autoTrader as any).evaluateSignal(signal);
-    assert.ok(decision, 'Auto-select should find qualified strategy');
+    // With 0 historical closed bars, Auto Quant MUST block selection cleanly (INSUFFICIENT DATA)
+    assert.strictEqual((emptyAutoTrader as any).evaluateSignal(signal), null, 'Auto Quant must block with INSUFFICIENT DATA when <120 closed bars');
+
+    // Load 160 valid closed historical candles in isolated CandleBuilder
+    const fullCb = new CandleBuilder();
+    const fullCandles = createMockCandles(160, 1.2500, 'up', tf);
+    fullCb.loadHistoricalCandles('GBPUSD_otc', tf, fullCandles);
+    const fullSe = new StrategyEngine(fullCb);
+    const fullAutoTrader = new AutoTraderEngine(fullSe, poService, undefined, undefined, undefined, fullCb, false);
+    fullAutoTrader.setTimeframe(tf);
+    fullAutoTrader.saveSettings({ asset: 'GBPUSD_otc', strategyId: 'auto', minSignalStrength: 65 });
+
+    const freshSignal: Signal = {
+      ...signal,
+      price: fullCandles[fullCandles.length - 1].close,
+      candleTimestamp: fullCandles[fullCandles.length - 1].time,
+      strategies: fullSe.evaluateStrategiesOnCandles(fullCandles, 'GBPUSD_otc', tf),
+    };
+
+    const decision = (fullAutoTrader as any).evaluateSignal(freshSignal);
+    assert.ok(decision, 'Auto Quant should select an OOS-verified strategy on 160 valid uptrend bars');
     assert.strictEqual(decision.action, 'call', 'Decision action should be call');
     assert.strictEqual(decision.duration, tf, 'Duration must equal the selected 30M timeframe (1800s)');
-    assert.ok(decision.strategyName.includes('EMA Trend'), 'Should pick highest scoring strategy (EMA Trend)');
+    assert.ok(decision.reason.includes('Quant'), 'Decision reason should carry Walk-Forward Quant telemetry');
   });
 
   it('6. Verifies SBAA Pro Engine integrates all 26 strategies and generates trade decision', () => {

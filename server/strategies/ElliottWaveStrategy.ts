@@ -92,7 +92,7 @@ export class ElliottWaveStrategy {
       }
     }
 
-    // Require at least 4 confirmed pivots to evaluate wave sequences
+    // Require at least 4 confirmed pivots to evaluate wave sequences (data itself is valid)
     if (pivots.length < 4) {
       return {
         strategyId: 'elliott_wave',
@@ -100,216 +100,243 @@ export class ElliottWaveStrategy {
         signal: 'WAIT',
         score: 0,
         weight: config.weight,
-        reasons: ['WAIT — Insufficient confirmed swing pivots to establish structural Elliott Wave sequence'],
+        reasons: [`WAIT — Only ${pivots.length}/4 alternating swing pivots confirmed for Elliott Wave structure`],
         candleTimestamp,
-        dataValid: false,
+        dataValid: true,
         bullishScore: 0,
         bearishScore: 0,
         percentage: 0,
         direction: 'NEUTRAL',
-        conditions: [],
+        conditions: [
+          {
+            id: 'ew_min_pivots',
+            name: 'Confirm >= 4 alternating swing pivots for Elliott Wave structure',
+            satisfied: false,
+            weight: 100,
+            isMandatory: true,
+            actual: `${pivots.length}/4 pivots`,
+          },
+        ],
       };
     }
 
-    // 2. Evaluate Potential Impulse vs Corrective Structures
+    // 2. Evaluate Potential Impulse vs Corrective Structures across all valid starting offsets
     const recentPivots = pivots.slice(-6); // Up to 6 pivots (P0 through P5)
     const numPivots = recentPivots.length;
 
-    // Check for Bullish Impulse (Trough -> Peak -> Trough -> Peak -> Trough -> Peak)
-    let isBullishImpulseCandidate = false;
-    let isBearishImpulseCandidate = false;
-
-    // Find the longest valid sequence ending near current price
     let bullishRules: { rule: string; passed: boolean; note: string }[] = [];
     let bearishRules: { rule: string; passed: boolean; note: string }[] = [];
-
-    // Bullish 5-Wave Test
-    // P0=Trough, P1=Peak, P2=Trough, P3=Peak, P4=Trough, (P5 optional)
-    const troughStartIndex = recentPivots.findIndex((p) => p.type === 'TROUGH');
     let bullWaves: ElliottWavePoint[] = [];
     let bearWaves: ElliottWavePoint[] = [];
+    let bestBullRank = -1;
+    let bestBearRank = -1;
 
-    if (troughStartIndex !== -1 && numPivots - troughStartIndex >= 3) {
-      const seq = recentPivots.slice(troughStartIndex);
-      const p0 = seq[0]; // Trough
-      const p1 = seq.length > 1 ? seq[1] : null; // Peak
-      const p2 = seq.length > 2 ? seq[2] : null; // Trough
-      const p3 = seq.length > 3 ? seq[3] : null; // Peak
-      const p4 = seq.length > 4 ? seq[4] : null; // Trough
-      const p5 = seq.length > 5 ? seq[5] : null; // Peak
+    // Bullish 5-Wave Test across all valid TROUGH starting pivots
+    for (let startIdx = 0; startIdx <= numPivots - 3; startIdx++) {
+      if (recentPivots[startIdx].type !== 'TROUGH') continue;
+      const seq = recentPivots.slice(startIdx);
+      const p0 = seq[0];
+      const p1 = seq.length > 1 ? seq[1] : null;
+      const p2 = seq.length > 2 ? seq[2] : null;
+      const p3 = seq.length > 3 ? seq[3] : null;
+      const p4 = seq.length > 4 ? seq[4] : null;
+      const p5 = seq.length > 5 ? seq[5] : null;
+      if (!p1 || !p2) continue;
 
-      if (p1 && p2) {
-        isBullishImpulseCandidate = true;
-        bullWaves.push({ label: '0', price: p0.price, time: p0.time, candleIndex: p0.candleIndex, type: 'TROUGH' });
-        bullWaves.push({ label: '1', price: p1.price, time: p1.time, candleIndex: p1.candleIndex, type: 'PEAK' });
+      const candidateWaves: ElliottWavePoint[] = [];
+      const candidateRules: { rule: string; passed: boolean; note: string }[] = [];
 
-        const w1Len = p1.price - p0.price;
-        const w2Retrace = (p1.price - p2.price) / Math.max(1e-5, w1Len);
-        const w2Rule = p2.price > p0.price && w2Retrace < 1.0;
-        bullishRules.push({
-          rule: 'Rule 1: Wave 2 never retraces 100% of Wave 1',
-          passed: w2Rule,
-          note: `Wave 2 retracement: ${(w2Retrace * 100).toFixed(1)}% (Low ${p2.price.toFixed(5)} > Base ${p0.price.toFixed(5)})`,
+      candidateWaves.push({ label: '0', price: p0.price, time: p0.time, candleIndex: p0.candleIndex, type: 'TROUGH' });
+      candidateWaves.push({ label: '1', price: p1.price, time: p1.time, candleIndex: p1.candleIndex, type: 'PEAK' });
+
+      const w1Len = p1.price - p0.price;
+      const w2Retrace = (p1.price - p2.price) / Math.max(1e-5, w1Len);
+      const w2Rule = p2.price > p0.price && w2Retrace < 1.0;
+      candidateRules.push({
+        rule: 'Rule 1: Wave 2 never retraces 100% of Wave 1',
+        passed: w2Rule,
+        note: `Wave 2 retracement: ${(w2Retrace * 100).toFixed(1)}% (Low ${p2.price.toFixed(5)} > Base ${p0.price.toFixed(5)})`,
+      });
+      candidateWaves.push({
+        label: '2',
+        price: p2.price,
+        time: p2.time,
+        candleIndex: p2.candleIndex,
+        type: 'TROUGH',
+        retracementOrExtension: Number(w2Retrace.toFixed(3)),
+      });
+
+      if (p3) {
+        const w3Len = p3.price - p2.price;
+        const w3ExceedsW1 = p3.price > p1.price;
+        const w3NotShortest = w3Len >= w1Len * 0.8;
+        candidateRules.push({
+          rule: 'Rule 2: Wave 3 exceeds Wave 1 high and shows impulsive expansion',
+          passed: w3ExceedsW1 && w3NotShortest,
+          note: `Wave 3 peak (${p3.price.toFixed(5)}) vs Wave 1 (${p1.price.toFixed(5)}), Length ratio: ${(w3Len / Math.max(1e-5, w1Len)).toFixed(2)}x`,
         });
-        bullWaves.push({
-          label: '2',
-          price: p2.price,
-          time: p2.time,
-          candleIndex: p2.candleIndex,
-          type: 'TROUGH',
-          retracementOrExtension: Number(w2Retrace.toFixed(3)),
+        candidateWaves.push({
+          label: '3',
+          price: p3.price,
+          time: p3.time,
+          candleIndex: p3.candleIndex,
+          type: 'PEAK',
+          retracementOrExtension: Number((w3Len / Math.max(1e-5, w1Len)).toFixed(3)),
         });
 
-        if (p3) {
-          const w3Len = p3.price - p2.price;
-          const w3ExceedsW1 = p3.price > p1.price;
-          const w3NotShortest = w3Len >= w1Len * 0.8; // Structural strength
-          bullishRules.push({
-            rule: 'Rule 2: Wave 3 exceeds Wave 1 high and shows impulsive expansion',
-            passed: w3ExceedsW1 && w3NotShortest,
-            note: `Wave 3 peak (${p3.price.toFixed(5)}) vs Wave 1 (${p1.price.toFixed(5)}), Length ratio: ${(w3Len / Math.max(1e-5, w1Len)).toFixed(2)}x`,
+        if (p4) {
+          const w4Overlap = p4.price < p1.price;
+          const w4Rule = config.strictWave4Territory ? !w4Overlap : p4.price >= p1.price * 0.998;
+          candidateRules.push({
+            rule: 'Rule 3: Wave 4 does not enter price territory of Wave 1',
+            passed: w4Rule,
+            note: `Wave 4 trough (${p4.price.toFixed(5)}) vs Wave 1 top (${p1.price.toFixed(5)})`,
           });
-          bullWaves.push({
-            label: '3',
-            price: p3.price,
-            time: p3.time,
-            candleIndex: p3.candleIndex,
-            type: 'PEAK',
-            retracementOrExtension: Number((w3Len / Math.max(1e-5, w1Len)).toFixed(3)),
+          candidateWaves.push({
+            label: '4',
+            price: p4.price,
+            time: p4.time,
+            candleIndex: p4.candleIndex,
+            type: 'TROUGH',
           });
 
-          if (p4) {
-            const w4Overlap = p4.price < p1.price;
-            const w4Rule = config.strictWave4Territory ? !w4Overlap : p4.price >= p1.price * 0.998;
-            bullishRules.push({
-              rule: 'Rule 3: Wave 4 does not enter price territory of Wave 1',
-              passed: w4Rule,
-              note: `Wave 4 trough (${p4.price.toFixed(5)}) vs Wave 1 top (${p1.price.toFixed(5)})`,
+          if (p5) {
+            const w5Rule = p5.price > p4.price;
+            candidateRules.push({
+              rule: 'Rule 4: Wave 5 terminates impulse in trend direction',
+              passed: w5Rule,
+              note: `Wave 5 peak (${p5.price.toFixed(5)}) above Wave 4 low`,
             });
-            bullWaves.push({
-              label: '4',
-              price: p4.price,
-              time: p4.time,
-              candleIndex: p4.candleIndex,
-              type: 'TROUGH',
+            candidateWaves.push({
+              label: '5',
+              price: p5.price,
+              time: p5.time,
+              candleIndex: p5.candleIndex,
+              type: 'PEAK',
             });
-
-            if (p5) {
-              const w5Rule = p5.price > p4.price;
-              bullishRules.push({
-                rule: 'Rule 4: Wave 5 terminates impulse in trend direction',
-                passed: w5Rule,
-                note: `Wave 5 peak (${p5.price.toFixed(5)}) above Wave 4 low`,
-              });
-              bullWaves.push({
-                label: '5',
-                price: p5.price,
-                time: p5.time,
-                candleIndex: p5.candleIndex,
-                type: 'PEAK',
-              });
-            }
           }
         }
       }
+
+      const passedCount = candidateRules.filter((r) => r.passed).length;
+      const candScore = Math.round((passedCount / Math.max(1, candidateRules.length)) * 100);
+      const lastLabel = candidateWaves[candidateWaves.length - 1]?.label;
+      const actionableBonus = lastLabel === '2' || lastLabel === '4' ? 50 : 0;
+      const rank = candScore * 100 + actionableBonus + candidateWaves.length * 5 + startIdx;
+      if (rank > bestBullRank) {
+        bestBullRank = rank;
+        bullWaves = candidateWaves;
+        bullishRules = candidateRules;
+      }
     }
 
-    // Bearish 5-Wave Test
-    // P0=Peak, P1=Trough, P2=Peak, P3=Trough, P4=Peak, (P5 optional)
-    const peakStartIndex = recentPivots.findIndex((p) => p.type === 'PEAK');
-    if (peakStartIndex !== -1 && numPivots - peakStartIndex >= 3) {
-      const seq = recentPivots.slice(peakStartIndex);
-      const p0 = seq[0]; // Peak
-      const p1 = seq.length > 1 ? seq[1] : null; // Trough
-      const p2 = seq.length > 2 ? seq[2] : null; // Peak
-      const p3 = seq.length > 3 ? seq[3] : null; // Trough
-      const p4 = seq.length > 4 ? seq[4] : null; // Peak
-      const p5 = seq.length > 5 ? seq[5] : null; // Trough
+    // Bearish 5-Wave Test across all valid PEAK starting pivots
+    for (let startIdx = 0; startIdx <= numPivots - 3; startIdx++) {
+      if (recentPivots[startIdx].type !== 'PEAK') continue;
+      const seq = recentPivots.slice(startIdx);
+      const p0 = seq[0];
+      const p1 = seq.length > 1 ? seq[1] : null;
+      const p2 = seq.length > 2 ? seq[2] : null;
+      const p3 = seq.length > 3 ? seq[3] : null;
+      const p4 = seq.length > 4 ? seq[4] : null;
+      const p5 = seq.length > 5 ? seq[5] : null;
+      if (!p1 || !p2) continue;
 
-      if (p1 && p2) {
-        isBearishImpulseCandidate = true;
-        bearWaves.push({ label: '0', price: p0.price, time: p0.time, candleIndex: p0.candleIndex, type: 'PEAK' });
-        bearWaves.push({ label: '1', price: p1.price, time: p1.time, candleIndex: p1.candleIndex, type: 'TROUGH' });
+      const candidateWaves: ElliottWavePoint[] = [];
+      const candidateRules: { rule: string; passed: boolean; note: string }[] = [];
 
-        const w1Len = p0.price - p1.price;
-        const w2Retrace = (p2.price - p1.price) / Math.max(1e-5, w1Len);
-        const w2Rule = p2.price < p0.price && w2Retrace < 1.0;
-        bearishRules.push({
-          rule: 'Rule 1: Bearish Wave 2 never retraces 100% of Wave 1',
-          passed: w2Rule,
-          note: `Wave 2 retracement: ${(w2Retrace * 100).toFixed(1)}% (High ${p2.price.toFixed(5)} < Peak ${p0.price.toFixed(5)})`,
+      candidateWaves.push({ label: '0', price: p0.price, time: p0.time, candleIndex: p0.candleIndex, type: 'PEAK' });
+      candidateWaves.push({ label: '1', price: p1.price, time: p1.time, candleIndex: p1.candleIndex, type: 'TROUGH' });
+
+      const w1Len = p0.price - p1.price;
+      const w2Retrace = (p2.price - p1.price) / Math.max(1e-5, w1Len);
+      const w2Rule = p2.price < p0.price && w2Retrace < 1.0;
+      candidateRules.push({
+        rule: 'Rule 1: Bearish Wave 2 never retraces 100% of Wave 1',
+        passed: w2Rule,
+        note: `Wave 2 retracement: ${(w2Retrace * 100).toFixed(1)}% (High ${p2.price.toFixed(5)} < Peak ${p0.price.toFixed(5)})`,
+      });
+      candidateWaves.push({
+        label: '2',
+        price: p2.price,
+        time: p2.time,
+        candleIndex: p2.candleIndex,
+        type: 'PEAK',
+        retracementOrExtension: Number(w2Retrace.toFixed(3)),
+      });
+
+      if (p3) {
+        const w3Len = p2.price - p3.price;
+        const w3ExceedsW1 = p3.price < p1.price;
+        const w3NotShortest = w3Len >= w1Len * 0.8;
+        candidateRules.push({
+          rule: 'Rule 2: Bearish Wave 3 breaks below Wave 1 low and shows impulsive expansion',
+          passed: w3ExceedsW1 && w3NotShortest,
+          note: `Wave 3 low (${p3.price.toFixed(5)}) vs Wave 1 (${p1.price.toFixed(5)}), Length ratio: ${(w3Len / Math.max(1e-5, w1Len)).toFixed(2)}x`,
         });
-        bearWaves.push({
-          label: '2',
-          price: p2.price,
-          time: p2.time,
-          candleIndex: p2.candleIndex,
-          type: 'PEAK',
-          retracementOrExtension: Number(w2Retrace.toFixed(3)),
+        candidateWaves.push({
+          label: '3',
+          price: p3.price,
+          time: p3.time,
+          candleIndex: p3.candleIndex,
+          type: 'TROUGH',
+          retracementOrExtension: Number((w3Len / Math.max(1e-5, w1Len)).toFixed(3)),
         });
 
-        if (p3) {
-          const w3Len = p2.price - p3.price;
-          const w3ExceedsW1 = p3.price < p1.price;
-          const w3NotShortest = w3Len >= w1Len * 0.8;
-          bearishRules.push({
-            rule: 'Rule 2: Bearish Wave 3 breaks below Wave 1 low and shows impulsive expansion',
-            passed: w3ExceedsW1 && w3NotShortest,
-            note: `Wave 3 low (${p3.price.toFixed(5)}) vs Wave 1 (${p1.price.toFixed(5)}), Length ratio: ${(w3Len / Math.max(1e-5, w1Len)).toFixed(2)}x`,
+        if (p4) {
+          const w4Overlap = p4.price > p1.price;
+          const w4Rule = config.strictWave4Territory ? !w4Overlap : p4.price <= p1.price * 1.002;
+          candidateRules.push({
+            rule: 'Rule 3: Bearish Wave 4 does not enter price territory of Wave 1',
+            passed: w4Rule,
+            note: `Wave 4 peak (${p4.price.toFixed(5)}) vs Wave 1 low (${p1.price.toFixed(5)})`,
           });
-          bearWaves.push({
-            label: '3',
-            price: p3.price,
-            time: p3.time,
-            candleIndex: p3.candleIndex,
-            type: 'TROUGH',
-            retracementOrExtension: Number((w3Len / Math.max(1e-5, w1Len)).toFixed(3)),
+          candidateWaves.push({
+            label: '4',
+            price: p4.price,
+            time: p4.time,
+            candleIndex: p4.candleIndex,
+            type: 'PEAK',
           });
 
-          if (p4) {
-            const w4Overlap = p4.price > p1.price;
-            const w4Rule = config.strictWave4Territory ? !w4Overlap : p4.price <= p1.price * 1.002;
-            bearishRules.push({
-              rule: 'Rule 3: Bearish Wave 4 does not enter price territory of Wave 1',
-              passed: w4Rule,
-              note: `Wave 4 peak (${p4.price.toFixed(5)}) vs Wave 1 low (${p1.price.toFixed(5)})`,
+          if (p5) {
+            const w5Rule = p5.price < p4.price;
+            candidateRules.push({
+              rule: 'Rule 4: Bearish Wave 5 terminates impulse in trend direction',
+              passed: w5Rule,
+              note: `Wave 5 low (${p5.price.toFixed(5)}) below Wave 4 peak`,
             });
-            bearWaves.push({
-              label: '4',
-              price: p4.price,
-              time: p4.time,
-              candleIndex: p4.candleIndex,
-              type: 'PEAK',
+            candidateWaves.push({
+              label: '5',
+              price: p5.price,
+              time: p5.time,
+              candleIndex: p5.candleIndex,
+              type: 'TROUGH',
             });
-
-            if (p5) {
-              const w5Rule = p5.price < p4.price;
-              bearishRules.push({
-                rule: 'Rule 4: Bearish Wave 5 terminates impulse in trend direction',
-                passed: w5Rule,
-                note: `Wave 5 low (${p5.price.toFixed(5)}) below Wave 4 peak`,
-              });
-              bearWaves.push({
-                label: '5',
-                price: p5.price,
-                time: p5.time,
-                candleIndex: p5.candleIndex,
-                type: 'TROUGH',
-              });
-            }
           }
         }
+      }
+
+      const passedCount = candidateRules.filter((r) => r.passed).length;
+      const candScore = Math.round((passedCount / Math.max(1, candidateRules.length)) * 100);
+      const lastLabel = candidateWaves[candidateWaves.length - 1]?.label;
+      const actionableBonus = lastLabel === '2' || lastLabel === '4' ? 50 : 0;
+      const rank = candScore * 100 + actionableBonus + candidateWaves.length * 5 + startIdx;
+      if (rank > bestBearRank) {
+        bestBearRank = rank;
+        bearWaves = candidateWaves;
+        bearishRules = candidateRules;
       }
     }
 
     // Calculate actual rule verification scores
     const bullPassed = bullishRules.filter((r) => r.passed).length;
     const bullTotal = Math.max(1, bullishRules.length);
-    const bullRuleScore = Math.round((bullPassed / bullTotal) * 100);
+    const bullRuleScore = bullishRules.length > 0 ? Math.round((bullPassed / bullTotal) * 100) : 0;
 
     const bearPassed = bearishRules.filter((r) => r.passed).length;
     const bearTotal = Math.max(1, bearishRules.length);
-    const bearRuleScore = Math.round((bearPassed / bearTotal) * 100);
+    const bearRuleScore = bearishRules.length > 0 ? Math.round((bearPassed / bearTotal) * 100) : 0;
 
     // Candle close confirmation
     const isBullCandle = currentCandle.close > currentCandle.open && currentCandle.close > prevCandle.close;

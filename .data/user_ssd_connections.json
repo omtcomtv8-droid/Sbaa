@@ -1,0 +1,17 @@
+{
+  "BpeQkvDc01MI9rCxWfmQJLtTfyx1": {
+    "id": "BpeQkvDc01MI9rCxWfmQJLtTfyx1",
+    "user_id": "BpeQkvDc01MI9rCxWfmQJLtTfyx1",
+    "provider": "pocket_option",
+    "account_reference": "98***05",
+    "connection_status": "EXPIRED",
+    "account_type": "DEMO",
+    "endpoint": "wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket",
+    "session_token_masked": "a:4:...d470",
+    "demo_balance": null,
+    "last_error": "Pocket Option Authentication Rejected (ServerDisconnect(41)): The session token is invalid, expired, or unauthorized for DEMO account.",
+    "created_at": "2026-11-24T08:19:15.577Z",
+    "updated_at": "2026-11-24T08:21:47.567Z",
+    "last_verified_at": null
+  }
+}

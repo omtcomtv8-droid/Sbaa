@@ -81,29 +81,35 @@ export class StochasticStrategy {
       };
     }
 
-    const isBullishCross = stochPrev.k <= stochPrev.d && stochCurr.k > stochCurr.d + 0.5;
-    const isBearishCross = stochPrev.k >= stochPrev.d && stochCurr.k < stochCurr.d - 0.5;
-    const isBullZone = stochCurr.k < 50;
-    const isBearZone = stochCurr.k > 50;
-    const isOversold = stochCurr.k <= config.oversold || stochPrev.k <= config.oversold;
-    const isOverbought = stochCurr.k >= config.overbought || stochPrev.k >= config.overbought;
+    const curr = candles[candles.length - 1];
+    const prev = candles[candles.length - 2];
+    const barRange = Math.max(1e-8, curr.high - curr.low);
+    const bodyRatio = Math.abs(curr.close - curr.open) / barRange;
+
+    const isBullCandle = curr.close > curr.open && curr.close > prev.close && bodyRatio >= 0.35;
+    const isBearCandle = curr.close < curr.open && curr.close < prev.close && bodyRatio >= 0.35;
+
+    const isBullishCross = stochPrev.k <= stochPrev.d && stochCurr.k > stochCurr.d + 2.0 && (stochCurr.k - stochPrev.k) >= 3.0;
+    const isBearishCross = stochPrev.k >= stochPrev.d && stochCurr.k < stochCurr.d - 2.0 && (stochPrev.k - stochCurr.k) >= 3.0;
+    const isOversold = (stochCurr.k <= config.oversold + 10 || stochPrev.k <= config.oversold + 4) && stochCurr.d <= config.oversold + 18;
+    const isOverbought = (stochCurr.k >= config.overbought - 10 || stochPrev.k >= config.overbought - 4) && stochCurr.d >= config.overbought - 18;
 
     const bullishConditions: StrategyCondition[] = [
-      { id: 'stoch_bull_cross', name: `%K (${stochCurr.k.toFixed(1)}) Crossed Above %D (${stochCurr.d.toFixed(1)})`, satisfied: isBullishCross, weight: 55, isMandatory: true },
-      { id: 'stoch_bull_mid', name: `%K in Lower Half (< 50)`, satisfied: isBullZone, weight: 20, isMandatory: true },
-      { id: 'stoch_oversold', name: `Extreme Oversold Origin (<= ${config.oversold})`, satisfied: isOversold, weight: 25, isMandatory: false },
+      { id: 'stoch_bull_cross', name: `%K (${stochCurr.k.toFixed(1)}) Crossed Above %D (${stochCurr.d.toFixed(1)})`, satisfied: isBullishCross, weight: 45, isMandatory: true },
+      { id: 'stoch_oversold', name: `Extreme Oversold Origin (%K/${config.oversold + 10}, %D/${config.oversold + 18})`, satisfied: isOversold, weight: 30, isMandatory: true },
+      { id: 'stoch_bull_candle', name: `Bullish Confirmation Candle`, satisfied: isBullCandle, weight: 25, isMandatory: true },
     ];
 
     const bearishConditions: StrategyCondition[] = [
-      { id: 'stoch_bear_cross', name: `%K (${stochCurr.k.toFixed(1)}) Crossed Below %D (${stochCurr.d.toFixed(1)})`, satisfied: isBearishCross, weight: 55, isMandatory: true },
-      { id: 'stoch_bear_mid', name: `%K in Upper Half (> 50)`, satisfied: isBearZone, weight: 20, isMandatory: true },
-      { id: 'stoch_overbought', name: `Extreme Overbought Origin (>= ${config.overbought})`, satisfied: isOverbought, weight: 25, isMandatory: false },
+      { id: 'stoch_bear_cross', name: `%K (${stochCurr.k.toFixed(1)}) Crossed Below %D (${stochCurr.d.toFixed(1)})`, satisfied: isBearishCross, weight: 45, isMandatory: true },
+      { id: 'stoch_overbought', name: `Extreme Overbought Origin (%K/${config.overbought - 10}, %D/${config.overbought - 18})`, satisfied: isOverbought, weight: 30, isMandatory: true },
+      { id: 'stoch_bear_candle', name: `Bearish Confirmation Candle`, satisfied: isBearCandle, weight: 25, isMandatory: true },
     ];
 
     const bullishScore = bullishConditions.reduce((acc, c) => acc + (c.satisfied ? c.weight : 0), 0);
     const bearishScore = bearishConditions.reduce((acc, c) => acc + (c.satisfied ? c.weight : 0), 0);
 
-    if (isBullishCross && isBullZone) {
+    if (isBullishCross && isOversold && isBullCandle) {
       return {
         strategyId: 'stochastic',
         strategyName: 'Stochastic Oscillator',
@@ -111,9 +117,8 @@ export class StochasticStrategy {
         score: (bullishScore / 100) * config.weight * 2,
         weight: config.weight,
         reasons: [
-          `Bullish Stochastic Cross: %K (${stochCurr.k.toFixed(1)}) crossed above %D (${stochCurr.d.toFixed(1)})`,
-          isOversold ? `Triggered from oversold region (<= ${config.oversold})` : '',
-        ].filter(Boolean),
+          `Bullish Stochastic Cross: %K (${stochCurr.k.toFixed(1)}) crossed above %D (${stochCurr.d.toFixed(1)}) from oversold zone`,
+        ],
         candleTimestamp,
         dataValid: true,
         bullishScore,
@@ -124,7 +129,7 @@ export class StochasticStrategy {
       };
     }
 
-    if (isBearishCross && isBearZone) {
+    if (isBearishCross && isOverbought && isBearCandle) {
       return {
         strategyId: 'stochastic',
         strategyName: 'Stochastic Oscillator',

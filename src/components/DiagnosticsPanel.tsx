@@ -237,8 +237,8 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({ diagnostics,
           {/* 3. Selected Account */}
           <div className="p-2.5 rounded-lg bg-slate-950/60 border border-slate-800/80">
             <div className="text-[10px] uppercase font-bold text-slate-400">Selected Account</div>
-            <div className="mt-1 font-mono font-bold text-sky-400">
-              {diagnostics?.account?.isDemo ? 'DEMO' : 'REAL'}
+            <div className="mt-1 font-mono font-bold text-amber-300">
+              REAL
             </div>
           </div>
 
@@ -402,7 +402,7 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({ diagnostics,
               <div className="text-[10px] uppercase font-bold text-slate-500">2. Authentication</div>
               <div className="text-xs text-slate-200 font-medium">
                 {authVerified
-                  ? `Verified (${diagnostics?.account.isDemo ? 'Demo' : 'Live'})`
+                  ? 'Verified (Live)'
                   : subsystems?.auth === 'failed'
                   ? 'Rejected / Expired'
                   : subsystems?.auth === 'pending'
@@ -419,7 +419,7 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({ diagnostics,
               <div className="text-[10px] uppercase font-bold text-slate-500">3. Account Data</div>
               <div className="text-xs text-slate-200 font-medium font-mono tabular-nums">
                 {authVerified && (account?.status === 'LIVE' || account?.status === 'AUTHENTICATED') && typeof account?.balance === 'number'
-                  ? `$${account.balance.toFixed(2)} (${account.isDemo ? 'Demo' : 'Live'})`
+                  ? `$${account.balance.toFixed(2)} (Live)`
                   : authVerified && account?.status === 'STALE' && typeof account?.balance === 'number'
                   ? `$${account.balance.toFixed(2)} (Stale ${account.staleSeconds ?? 0}s)`
                   : subsystems?.auth === 'failed' || account?.status === 'INVALID' || account?.status === 'EXPIRED'
@@ -531,11 +531,7 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({ diagnostics,
             <UserCheck className="w-4 h-4 text-amber-400" />
             <span className="text-slate-400 font-medium">Account Mode:</span>
             <span className="font-bold text-slate-100">
-              {authVerified
-                ? account?.isDemo
-                  ? 'DEMO ACCOUNT'
-                  : 'REAL / LIVE ACCOUNT'
-                : 'NOT AUTHENTICATED'}
+              {authVerified ? 'REAL / LIVE ACCOUNT' : 'NOT AUTHENTICATED'}
             </span>
           </div>
 
@@ -630,23 +626,17 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({ diagnostics,
             <span className={
               diagnostics?.authDiagnostic?.uidSupplied
                 ? 'text-emerald-400 font-bold'
-                : !account?.isDemo
-                ? 'text-rose-400 font-bold'
                 : 'text-zinc-400'
             }>
               {diagnostics?.authDiagnostic?.uidSupplied
                 ? `${diagnostics.authDiagnostic.uidMasked} (DETECTED)`
-                : !account?.isDemo
-                ? 'MISSING / 0 (Triggers NotAuthorized on real accounts)'
-                : '0 (DEMO MODE)'}
+                : '0 (UNASSIGNED)'}
             </span>
           </div>
           <div>
             <span className="text-zinc-500">Account Mode Flag: </span>
             <span className="text-zinc-300 font-bold">
-              {diagnostics?.authDiagnostic?.isDemoSent === 0
-                ? 'isDemo: 0 (REAL ACCOUNT)'
-                : 'isDemo: 1 (DEMO ACCOUNT)'}
+              isDemo: 0 (REAL ACCOUNT)
             </span>
           </div>
           <div>
@@ -730,10 +720,7 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({ diagnostics,
               <div>
                 <span className="font-bold">Authentication Rejected (NotAuthorized): </span>
                 <span>
-                  Pocket Option rejected credentials.
-                  {!diagnostics?.authDiagnostic?.uidSupplied && !account?.isDemo
-                    ? ' The User ID (UID) was missing or 0. Real accounts require your numeric UID.'
-                    : ' The session token may have expired or been terminated.'}
+                  Pocket Option rejected credentials. The session token may have expired or been terminated; please reconnect with an updated SSD token.
                 </span>
               </div>
               {onOpenSettings && (

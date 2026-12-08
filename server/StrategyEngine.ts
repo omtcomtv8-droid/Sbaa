@@ -36,6 +36,7 @@ import {
 import { CandlestickPatternEngine } from './CandlestickPatternEngine';
 import { MarketRegimeEngine } from './MarketRegimeEngine';
 import { SignalExplanationEngine } from './SignalExplanationEngine';
+import { QuantStrategySelector, QuantSelectionDecisionLog } from './sbaa/QuantStrategySelector';
 import { EmaTrendStrategy } from './strategies/EmaTrendStrategy';
 import { RsiMomentumStrategy } from './strategies/RsiMomentumStrategy';
 import { MacdStrategy } from './strategies/MacdStrategy';
@@ -65,6 +66,15 @@ import { DarvasBoxStrategy } from './strategies/DarvasBoxStrategy';
 import { MarketDataStore } from './MarketDataStore';
 import { CentralIndicatorEngine } from './CentralIndicatorEngine';
 import { FinalSignalGate } from './FinalSignalGate';
+import {
+  isTrendFollowingProStrategy,
+  pythonStrategyBridge,
+  TREND_FOLLOWING_PRO_ID,
+} from './PythonStrategyBridge';
+import { TURTLE_PRO_ID, TurtleTradingProStrategy } from './strategies/TurtleTradingProStrategy';
+import { DEFAULT_TURTLE_CONFIG, sanitizeTurtleConfig } from '../src/utils/turtleProEngine';
+import { PTJ_PRO_ID, PtjProStrategy } from './strategies/PtjProStrategy';
+import { DEFAULT_PTJ_CONFIG, sanitizePtjConfig } from '../src/utils/ptjProEngine';
 
 export class StrategyEngine {
   private candleBuilder: CandleBuilder;
@@ -82,6 +92,7 @@ export class StrategyEngine {
   private candleAnalysisSnapshots: CandleAnalysisSnapshot[] = [];
   private analysisVersion: number = 1;
   private activeConfirmedSignal: Signal | null = null;
+  private pythonResults: Map<string, StrategyResult> = new Map<string, StrategyResult>();
 
   constructor(candleBuilder: CandleBuilder, settings?: Partial<StrategySettings>, marketDataStore?: MarketDataStore) {
     this.candleBuilder = candleBuilder;
@@ -89,6 +100,22 @@ export class StrategyEngine {
     if (marketDataStore) {
       this.marketDataStore = marketDataStore;
     }
+  }
+
+  private getPythonCacheKey(asset: string, timeframe: number): string {
+    return `${asset}_${timeframe}`;
+  }
+
+  public updatePythonStrategyResult(asset: string, timeframe: number, result: StrategyResult): void {
+    this.pythonResults.set(this.getPythonCacheKey(asset, timeframe), result);
+  }
+
+  public getPythonStrategyResult(asset: string, timeframe: number): StrategyResult | undefined {
+    return this.pythonResults.get(this.getPythonCacheKey(asset, timeframe));
+  }
+
+  public clearPythonStrategyResults(): void {
+    this.pythonResults.clear();
   }
 
   public getStateMachineState(): SignalStateMachineState {
@@ -182,6 +209,8 @@ export class StrategyEngine {
       breakout: { ...this.settings.breakout, ...newSettings.breakout },
       marketStructure: { ...this.settings.marketStructure, ...newSettings.marketStructure },
       multiConfluence: { ...this.settings.multiConfluence, ...newSettings.multiConfluence },
+      turtlePro: sanitizeTurtleConfig({ ...this.settings.turtlePro, ...newSettings.turtlePro }),
+      ptjPro: sanitizePtjConfig({ ...this.settings.ptjPro, ...newSettings.ptjPro }),
     } as any;
   }
 
@@ -302,6 +331,14 @@ export class StrategyEngine {
         consolidationCandlesRequired: 3,
         ...custom?.darvasBox,
       },
+      turtlePro: sanitizeTurtleConfig({
+        ...DEFAULT_TURTLE_CONFIG,
+        ...custom?.turtlePro,
+      }),
+      ptjPro: sanitizePtjConfig({
+        ...DEFAULT_PTJ_CONFIG,
+        ...custom?.ptjPro,
+      }),
     };
   }
 
@@ -627,30 +664,29 @@ export class StrategyEngine {
       }
     }
 
-    // 5. Critical Runtime Context Assertion: Verify asset match
-    for (const c of candlesToAnalyze.slice(-5)) {
-      if (c.asset && c.asset !== asset) {
-        this.stateMachineState = 'WAITING_FOR_SETUP';
-        const waitSignal = this.createWaitSignal(
-          asset,
-          timeframe,
-          currentPrice,
-          lastCandleTime,
-          'ANALYSIS CONTEXT MISMATCH: Candle symbol does not match requested asset',
-          [`Requested asset: ${asset}, but candle contains: ${c.asset}`, 'Blocking calculation to prevent false signals'],
-          'ERROR',
-          [],
-          'UNCERTAIN',
-          'INVALID_MARKET_DATA',
-          targetCandle
-        );
-        waitSignal.stateMachineState = 'WAITING_FOR_SETUP';
-        waitSignal.engineState = 'WAITING';
-        return {
-          signal: waitSignal,
-          snapshot: this.createSnapshot(asset, timeframe, targetCandle, isClosedCandle, {}, [], 0, 0, 0, 0, 0, 'WAITING_FOR_SETUP', 'WAIT', waitSignal.details, null),
-        };
-      }
+    // 5. Critical Runtime Context & OHLC Physics Integrity Assertion
+    const seriesCheck = StrategyEngine.validateCandleSeries(candlesToAnalyze, asset, timeframe);
+    if (!seriesCheck.valid) {
+      this.stateMachineState = 'WAITING_FOR_SETUP';
+      const waitSignal = this.createWaitSignal(
+        asset,
+        timeframe,
+        currentPrice,
+        lastCandleTime,
+        seriesCheck.reason || 'INVALID_MARKET_DATA: Candle series failed OHLC or chronological integrity check',
+        [seriesCheck.reason || 'Invalid OHLC / timestamp / symbol / timeframe data detected', 'Blocking calculation to prevent false signals'],
+        'ERROR',
+        [],
+        'UNCERTAIN',
+        'INVALID_MARKET_DATA',
+        targetCandle
+      );
+      waitSignal.stateMachineState = 'WAITING_FOR_SETUP';
+      waitSignal.engineState = 'WAITING';
+      return {
+        signal: waitSignal,
+        snapshot: this.createSnapshot(asset, timeframe, targetCandle, isClosedCandle, {}, [], 0, 0, 0, 0, 0, 'WAITING_FOR_SETUP', 'WAIT', waitSignal.details, null),
+      };
     }
 
     // State Transition: Active evaluation in progress
@@ -711,6 +747,23 @@ export class StrategyEngine {
       return enriched;
     });
 
+    // Always evaluate Richard Dennis Turtle Trading Pro & Paul Tudor Jones PRO independently for live chart dashboard & overlays
+    const turtleEvalRaw = TurtleTradingProStrategy.evaluate(candlesToAnalyze, this.settings.turtlePro, {
+      asset,
+      timeframe,
+      livePrice: currentPrice,
+    });
+    const turtleEval = this.enrichStrategyResult(turtleEvalRaw, currentPrice, strategyContext);
+    (turtleEval as any).enabled = this.isStrategyEnabled(TURTLE_PRO_ID, 'turtlePro');
+
+    const ptjEvalRaw = PtjProStrategy.evaluate(candlesToAnalyze, this.settings.ptjPro, {
+      asset,
+      timeframe,
+      livePrice: currentPrice,
+    });
+    const ptjEval = this.enrichStrategyResult(ptjEvalRaw, currentPrice, strategyContext);
+    (ptjEval as any).enabled = this.isStrategyEnabled(PTJ_PRO_ID, 'ptjPro');
+
     // Strategy Selection Filtering (Rules 23, 24, 25)
     const selectedStratId = this.settings.strategy || this.settings.selectedStrategy;
     const isMultiMode = !selectedStratId ||
@@ -725,7 +778,61 @@ export class StrategyEngine {
     let focusedStrategy: StrategyResult | undefined = undefined;
 
     let activeStrategies: StrategyResult[] = [];
-    if (!isMultiMode && selectedStratId) {
+    if (
+      !isMultiMode &&
+      selectedStratId &&
+      (selectedStratId.toLowerCase() === TURTLE_PRO_ID || selectedStratId.toLowerCase().includes('turtle'))
+    ) {
+      focusedStrategy = turtleEval;
+      isSingleStrategy = true;
+      activeStrategies = [turtleEval];
+    } else if (
+      !isMultiMode &&
+      selectedStratId &&
+      (selectedStratId.toLowerCase() === PTJ_PRO_ID ||
+        selectedStratId.toLowerCase() === 'ptj' ||
+        selectedStratId.toLowerCase().includes('paul') ||
+        selectedStratId.toLowerCase().includes('tudor'))
+    ) {
+      focusedStrategy = ptjEval;
+      isSingleStrategy = true;
+      activeStrategies = [ptjEval];
+    } else if (!isMultiMode && selectedStratId && isTrendFollowingProStrategy(selectedStratId)) {
+      const cachedPy = this.pythonResults.get(this.getPythonCacheKey(asset, timeframe));
+      let pyRes: StrategyResult;
+      if (cachedPy && cachedPy.candleTimestamp === lastCandleTime) {
+        pyRes = cachedPy;
+      } else if (cachedPy && !cachedPy.dataValid) {
+        pyRes = cachedPy;
+      } else if (pythonStrategyBridge.getStatus().workerStopped) {
+        pyRes = pythonStrategyBridge.buildWaitResultFromError(
+          asset,
+          timeframe,
+          candlesToAnalyze,
+          'محرك Python متوقف حالياً؛ البقاء الآمن على حالة الانتظار WAIT.',
+          'ERROR'
+        );
+      } else if (candleCount < 210) {
+        pyRes = pythonStrategyBridge.buildWaitResultFromError(
+          asset,
+          timeframe,
+          candlesToAnalyze,
+          `بيانات غير كافية لاستراتيجية TREND FOLLOWING PRO: يلزم 210+ شمعة مغلقة (المتاح: ${candleCount}).`,
+          'INSUFFICIENT_DATA'
+        );
+      } else {
+        pyRes = pythonStrategyBridge.buildWaitResultFromError(
+          asset,
+          timeframe,
+          candlesToAnalyze,
+          'بانتظار إكمال تحليل محرك Python للشمعة المغلقة الحالية.',
+          'WAITING_FOR_DATA'
+        );
+      }
+      focusedStrategy = pyRes;
+      isSingleStrategy = true;
+      activeStrategies = [pyRes];
+    } else if (!isMultiMode && selectedStratId) {
       const focused = StrategyEngine.matchStrategyById(strategyResults, selectedStratId);
       if (focused && focused.dataValid) {
         focusedStrategy = focused;
@@ -753,19 +860,21 @@ export class StrategyEngine {
     const upConfluence = totalActive > 0 ? Math.round((upVotes / totalActive) * 100) : 0;
     const downConfluence = totalActive > 0 ? Math.round((downVotes / totalActive) * 100) : 0;
 
-    // In Auto Mode: dynamically select top-scoring qualified setup without directional contradiction
+    // In Auto Mode: use Causal Walk-Forward Quantitative Selector across strategies (never single-candle luck or array order)
     let autoSelectedStrategy: StrategyResult | undefined = undefined;
+    let autoQuantReport: QuantSelectionDecisionLog | null = null;
     if (isAutoMode) {
-      const topUp = upStrategies.slice().sort((a, b) => (b.normalizedScore ?? 0) - (a.normalizedScore ?? 0))[0];
-      const topDown = downStrategies.slice().sort((a, b) => (b.normalizedScore ?? 0) - (a.normalizedScore ?? 0))[0];
-
-      if (topUp && (!topDown || (topUp.normalizedScore ?? 0) >= (topDown.normalizedScore ?? 0))) {
-        if (upVotes >= downVotes) {
-          autoSelectedStrategy = topUp;
-        }
-      } else if (topDown) {
-        if (downVotes >= upVotes) {
-          autoSelectedStrategy = topDown;
+      autoQuantReport = QuantStrategySelector.selectBestStrategy(candlesToAnalyze, {
+        asset,
+        timeframe,
+      });
+      if (autoQuantReport.status === 'SELECTED' && autoQuantReport.selectedStrategy) {
+        const winnerId = autoQuantReport.selectedStrategy.strategyId;
+        const winnerEval = activeStrategies.find((s) => s.strategyId === winnerId);
+        // Reject entry if >=2 UP and >=2 DOWN strong strategies conflict simultaneously
+        const hasDirectionalConflict = upVotes >= 2 && downVotes >= 2 && upScore >= 120 && downScore >= 120;
+        if (winnerEval && winnerEval.qualified && (winnerEval.signal === 'UP' || winnerEval.signal === 'DOWN') && !hasDirectionalConflict) {
+          autoSelectedStrategy = winnerEval;
         }
       }
     }
@@ -943,7 +1052,20 @@ export class StrategyEngine {
       : false;
 
     if (thresholdPassed) {
-      passedConditions.push(`Automatic Strategy Confidence validated (${Math.round(actualConfidence)}%) with positive quantitative edge`);
+      if (isAutoMode && autoQuantReport?.status === 'SELECTED' && autoQuantReport.selectedStrategy) {
+        const w = autoQuantReport.selectedStrategy;
+        passedConditions.push(
+          `[Auto Quant] Selected ${w.strategyName} (QuantScore ${w.quantScore}/100, OOS Exp +${w.oosExpectancyR}R, WinRate ${w.oosWinRate}%, Regime ${autoQuantReport.marketRegime.regime})`
+        );
+      } else {
+        passedConditions.push(`Automatic Strategy Confidence validated (${Math.round(actualConfidence)}%) with positive quantitative edge`);
+      }
+    } else if (isAutoMode && autoQuantReport && autoQuantReport.status !== 'SELECTED') {
+      failedConditions.push(`[Auto Quant ${autoQuantReport.status}] ${autoQuantReport.summaryReasonEn}`);
+    } else if (isAutoMode && autoQuantReport?.status === 'SELECTED' && autoQuantReport.selectedStrategy && !autoSelectedStrategy) {
+      failedConditions.push(
+        `[Auto Quant] Selected ${autoQuantReport.selectedStrategy.strategyName} (${autoQuantReport.selectedStrategy.quantScore}/100) is currently WAIT on closed candle`
+      );
     } else {
       failedConditions.push(`Quantitative criteria incomplete: Awaiting minimum ${minConfirmations} agreeing strategy confirmations`);
     }
@@ -951,7 +1073,7 @@ export class StrategyEngine {
     // Rules 13 & 14: Determine if candle confirmation is strictly mandatory for the selected strategy
     const isSingleCandleStrategy = isSingleStrategy && (
       activeStrategies[0]?.strategyId?.toLowerCase().includes('candle') ||
-      activeStrategies[0]?.strategyId?.toLowerCase().includes('price-action') ||
+      activeStrategies[0]?.strategyId?.toLowerCase().includes('price_action') ||
       activeStrategies[0]?.strategyId?.toLowerCase().includes('pinbar') ||
       activeStrategies[0]?.strategyId?.toLowerCase().includes('engulfing') ||
       activeStrategies[0]?.strategyId?.toLowerCase().includes('doji') ||
@@ -960,6 +1082,26 @@ export class StrategyEngine {
     const requiresStrictCandleConfirmation = Boolean(
       this.settings.global.requireCandleConfirmation || isSingleCandleStrategy
     );
+
+    // Reversal, oscillator, level-reaction, and candlestick strategies intentionally counter lagging trend indicators
+    const REVERSAL_OR_PATTERN_STRATEGIES = new Set([
+      'rsi_reversal',
+      'bollinger_bounce',
+      'stochastic',
+      'cci_strategy',
+      'support_resistance',
+      'fibonacci',
+      'candlestick_pattern',
+      'price_action',
+      'pivot_point',
+      TREND_FOLLOWING_PRO_ID,
+      TURTLE_PRO_ID,
+      PTJ_PRO_ID,
+    ]);
+    const focusedStrategyId = activeStrategies[0]?.strategyId;
+    const skipLaggingTrendConflict =
+      (isSingleStrategy && Boolean(focusedStrategyId && REVERSAL_OR_PATTERN_STRATEGIES.has(focusedStrategyId))) ||
+      (isAutoMode && Boolean(autoSelectedStrategy && REVERSAL_OR_PATTERN_STRATEGIES.has(autoSelectedStrategy.strategyId)));
 
     // Direction & Real Candle Validation (Rules 13 & 14)
     let candleConfirmed = false;
@@ -990,17 +1132,19 @@ export class StrategyEngine {
         failedConditions.push(`Strategy requires strict bullish candle confirmation, but trigger candle is ${candleDirection}`);
       }
 
-      // Indicator conflict check for UP (proportional to asset price scale)
-      const macdConflictThreshold = Math.max(1e-7, currentPrice * 0.00025);
-      const emaSpreadThreshold = Math.max(1e-7, currentPrice * 0.00018);
-      if (indicators.macd && indicators.macd.histogram !== null && indicators.macd.histogram < -macdConflictThreshold && indicators.macd.macd < indicators.macd.signal) {
-        conflictingConditions.push('MACD histogram negative and expanding downward');
-      }
-      if (indicators.rsi !== null && indicators.rsi < 35) {
-        conflictingConditions.push(`RSI (${indicators.rsi.toFixed(1)}) indicates strong bearish momentum`);
-      }
-      if (indicators.ema9 !== null && indicators.ema21 !== null && indicators.ema9 < indicators.ema21 - emaSpreadThreshold) {
-        conflictingConditions.push('EMA9 is below EMA21 in bearish alignment');
+      // Indicator conflict check for UP (skipped when single strategy or reversal/pattern auto-pick evaluates intentionally)
+      if (!skipLaggingTrendConflict) {
+        const macdConflictThreshold = Math.max(1e-7, currentPrice * 0.00025);
+        const emaSpreadThreshold = Math.max(1e-7, currentPrice * 0.00018);
+        if (indicators.macd && indicators.macd.histogram !== null && indicators.macd.histogram < -macdConflictThreshold && indicators.macd.macd < indicators.macd.signal) {
+          conflictingConditions.push('MACD histogram negative and expanding downward');
+        }
+        if (indicators.rsi !== null && indicators.rsi < 35) {
+          conflictingConditions.push(`RSI (${indicators.rsi.toFixed(1)}) indicates strong bearish momentum`);
+        }
+        if (indicators.ema9 !== null && indicators.ema21 !== null && indicators.ema9 < indicators.ema21 - emaSpreadThreshold) {
+          conflictingConditions.push('EMA9 is below EMA21 in bearish alignment');
+        }
       }
     } else if (proposedDirection === 'DOWN') {
       const isBearishCandle = candleDirection === 'BEARISH';
@@ -1027,17 +1171,19 @@ export class StrategyEngine {
         failedConditions.push(`Strategy requires strict bearish candle confirmation, but trigger candle is ${candleDirection}`);
       }
 
-      // Indicator conflict check for DOWN (proportional to asset price scale)
-      const macdConflictThreshold = Math.max(1e-7, currentPrice * 0.00025);
-      const emaSpreadThreshold = Math.max(1e-7, currentPrice * 0.00018);
-      if (indicators.macd && indicators.macd.histogram !== null && indicators.macd.histogram > macdConflictThreshold && indicators.macd.macd > indicators.macd.signal) {
-        conflictingConditions.push('MACD histogram positive and expanding upward');
-      }
-      if (indicators.rsi !== null && indicators.rsi > 65) {
-        conflictingConditions.push(`RSI (${indicators.rsi.toFixed(1)}) indicates strong bullish momentum`);
-      }
-      if (indicators.ema9 !== null && indicators.ema21 !== null && indicators.ema9 > indicators.ema21 + emaSpreadThreshold) {
-        conflictingConditions.push('EMA9 is above EMA21 in bullish alignment');
+      // Indicator conflict check for DOWN (skipped when single strategy or reversal/pattern auto-pick evaluates intentionally)
+      if (!skipLaggingTrendConflict) {
+        const macdConflictThreshold = Math.max(1e-7, currentPrice * 0.00025);
+        const emaSpreadThreshold = Math.max(1e-7, currentPrice * 0.00018);
+        if (indicators.macd && indicators.macd.histogram !== null && indicators.macd.histogram > macdConflictThreshold && indicators.macd.macd > indicators.macd.signal) {
+          conflictingConditions.push('MACD histogram positive and expanding upward');
+        }
+        if (indicators.rsi !== null && indicators.rsi > 65) {
+          conflictingConditions.push(`RSI (${indicators.rsi.toFixed(1)}) indicates strong bullish momentum`);
+        }
+        if (indicators.ema9 !== null && indicators.ema21 !== null && indicators.ema9 > indicators.ema21 + emaSpreadThreshold) {
+          conflictingConditions.push('EMA9 is above EMA21 in bullish alignment');
+        }
       }
     }
 
@@ -1060,7 +1206,7 @@ export class StrategyEngine {
     }
 
     // Authoritative Final Signal Gate Evaluation (Rule 4, 5, 6, 7)
-    const selectedThreshold = this.settings.selectedThreshold ?? this.settings.global.selectedThreshold ?? 80;
+    const selectedThreshold = this.settings.selectedThreshold ?? this.settings.global.selectedThreshold ?? 70;
     const analysisMode: AnalysisMode = this.settings.global.analysisMode || (this.settings.global.requireClosedCandle !== false ? 'CLOSED_CANDLE' : 'INTRABAR');
 
     const configuredCooldown = this.settings.global.signalCooldownSeconds || 30;
@@ -1149,6 +1295,15 @@ export class StrategyEngine {
       `Confluence Agreement: UP ${upVotes}/${totalActive} (${upConfluence}%), DOWN ${downVotes}/${totalActive} (${downConfluence}%)`,
       `Trigger Candle: ${candleDirection} (${patternName}) • Closed: ${isClosedCandle ? 'YES' : 'FORMING'}`,
       `Market Regime: ${marketRegimeResult.label}`,
+      ...(autoQuantReport
+        ? [
+            `Auto Quant Status: ${autoQuantReport.status}${
+              autoQuantReport.selectedStrategy
+                ? ` · Winner: ${autoQuantReport.selectedStrategy.strategyName} (${autoQuantReport.selectedStrategy.quantScore}/100)`
+                : ''
+            }`,
+          ]
+        : []),
       ...gateResult.passedConditions.map((p) => `[PASS] ${p}`),
       ...gateResult.blockedReasons.map((b) => `[BLOCKER] ${b}`),
       ...(proposedDirection === 'UP'
@@ -1355,6 +1510,8 @@ export class StrategyEngine {
       gannData: strategyResults.find((s) => s.strategyId === 'gann_price_time')?.gannData,
       elliottData: strategyResults.find((s) => s.strategyId === 'elliott_wave')?.elliottData,
       darvasData: strategyResults.find((s) => s.strategyId === 'darvas_box')?.darvasData,
+      turtleData: turtleEval.turtleData,
+      ptjData: ptjEval.ptjData,
       expiryRecommendation: finalType === 'WAIT' ? 'N/A (Holding in WAIT state)' : expiryRecommendation,
       expiryDurationSec: expirySec,
       expiresAt: finalType !== 'WAIT' ? expiresAt : undefined,
@@ -1664,7 +1821,7 @@ export class StrategyEngine {
       strength: candidateConfidence,
       confidence: candidateConfidence,
       actualConfidence: candidateConfidence,
-      selectedThreshold: this.settings.selectedThreshold ?? this.settings.global.selectedThreshold ?? 80,
+      selectedThreshold: this.settings.selectedThreshold ?? this.settings.global.selectedThreshold ?? 70,
       blockedReasons: [reason],
       passedConditions: [],
       score: 0,
@@ -2160,13 +2317,38 @@ export class StrategyEngine {
     const aliasMap: Record<string, string> = {
       smc: 'market_structure',
       smartmoney: 'market_structure',
+      marketstructure: 'market_structure',
       bollingerbands: 'bollinger_bounce',
       bollinger: 'bollinger_bounce',
       ematrend: 'ema_trend',
+      smacrossover: 'sma_crossover',
+      maalignment: 'ma_alignment',
       cci: 'cci_strategy',
       ichimoku: 'ichimoku_cloud',
       candlestick: 'candlestick_pattern',
       rsi: 'rsi_momentum',
+      rsimomentum: 'rsi_momentum',
+      rsireversal: 'rsi_reversal',
+      rsireversion: 'rsi_reversal',
+      supertrend: 'supertrend',
+      volumeflow: 'volume_flow',
+      pivot: 'pivot_point',
+      gann: 'gann_price_time',
+      elliott: 'elliott_wave',
+      darvas: 'darvas_box',
+      multiconfluence: 'multi_confluence',
+      supportresistance: 'support_resistance',
+      priceaction: 'price_action',
+      atrvolatility: 'atr_volatility',
+      adxtrend: 'adx_trend',
+      parabolicsar: 'parabolic_sar',
+      turtle: 'turtle_pro',
+      turtlepro: 'turtle_pro',
+      richarddennisturtle: 'turtle_pro',
+      ptj: 'ptj_pro',
+      ptjpro: 'ptj_pro',
+      paultudorjones: 'ptj_pro',
+      paultudorjonespro: 'ptj_pro',
     };
     const aliasedId = aliasMap[normTarget];
 
@@ -2193,12 +2375,56 @@ export class StrategyEngine {
     });
   }
 
+  public static validateCandleSeries(
+    candles: Candle[],
+    asset?: string,
+    timeframe?: number
+  ): { valid: boolean; reason?: string } {
+    if (!Array.isArray(candles) || candles.length === 0) {
+      return { valid: false, reason: 'Empty candle series' };
+    }
+    for (let i = 0; i < candles.length; i++) {
+      const c = candles[i];
+      if (!c) {
+        return { valid: false, reason: `Missing candle object at index ${i}` };
+      }
+      if (asset && c.asset && c.asset !== asset) {
+        return { valid: false, reason: `ANALYSIS CONTEXT MISMATCH: Candle symbol ${c.asset} != ${asset}` };
+      }
+      if (timeframe && c.timeframe && c.timeframe !== timeframe) {
+        return { valid: false, reason: `TIMEFRAME MISMATCH: Candle timeframe ${c.timeframe}s != ${timeframe}s` };
+      }
+      if (
+        !Number.isFinite(c.open) ||
+        !Number.isFinite(c.high) ||
+        !Number.isFinite(c.low) ||
+        !Number.isFinite(c.close) ||
+        !Number.isFinite(c.time) ||
+        c.time <= 0 ||
+        c.open <= 0 ||
+        c.high <= 0 ||
+        c.low <= 0 ||
+        c.close <= 0 ||
+        c.high < Math.max(c.open, c.close) - 1e-8 ||
+        c.low > Math.min(c.open, c.close) + 1e-8 ||
+        c.high < c.low - 1e-8
+      ) {
+        return { valid: false, reason: `INVALID_MARKET_DATA: Corrupt OHLC physics at index ${i}` };
+      }
+      if (i > 0 && c.time <= candles[i - 1].time) {
+        return { valid: false, reason: `INVALID_MARKET_DATA: Non-monotonic timestamp at index ${i}` };
+      }
+    }
+    return { valid: true };
+  }
+
   /**
    * Evaluates all 26 quantitative strategy modules on a given chronological candle slice.
    * Used by AutoTraderEngine.runBacktest so historical simulation uses genuine live math without divergence.
    */
   public evaluateStrategiesOnCandles(candles: Candle[], asset: string = 'ASSET', timeframe: number = 60): StrategyResult[] {
     if (!candles || candles.length === 0) return [];
+    const seriesCheck = StrategyEngine.validateCandleSeries(candles, undefined, undefined);
     const lastCandle = candles[candles.length - 1];
     const prevCandle = candles.length > 1 ? candles[candles.length - 2] : null;
     const context: StrategyContext = {
@@ -2207,10 +2433,10 @@ export class StrategyEngine {
       candles,
       currentCandle: lastCandle,
       previousCandle: prevCandle,
-      lastTickTimestamp: (lastCandle.time || 0) * 1000,
-      lastCandleTimestamp: lastCandle.time || 0,
+      lastTickTimestamp: (lastCandle?.time || 0) * 1000,
+      lastCandleTimestamp: lastCandle?.time || 0,
       dataFreshness: 0,
-      currentPrice: lastCandle.close,
+      currentPrice: Number.isFinite(lastCandle?.close) ? lastCandle.close : 0,
     };
 
     const rawResults: StrategyResult[] = [
@@ -2241,6 +2467,23 @@ export class StrategyEngine {
       ElliottWaveStrategy.evaluate(candles, this.settings.elliottWave),
       DarvasBoxStrategy.evaluate(candles, this.settings.darvasBox),
     ];
+
+    if (!seriesCheck.valid) {
+      return rawResults.map((s) =>
+        this.enrichStrategyResult(
+          {
+            ...s,
+            signal: 'WAIT',
+            score: 0,
+            dataValid: false,
+            status: 'INVALID_MARKET_DATA',
+            reasons: [seriesCheck.reason || 'Invalid or corrupted market candle data'],
+          },
+          0,
+          context
+        )
+      );
+    }
 
     return rawResults.map((s) => this.enrichStrategyResult(s, lastCandle.close, context));
   }

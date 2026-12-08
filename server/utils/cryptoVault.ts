@@ -1,9 +1,12 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12;
+const VAULT_KEY_PATH = path.resolve(process.cwd(), '.data', '.vault.key');
 
-let ephemeralKey: Buffer | null = null;
+let cachedVaultKey: Buffer | null = null;
 
 function resolveEncryptionKey(): Buffer {
   const configured =
@@ -15,10 +18,35 @@ function resolveEncryptionKey(): Buffer {
     return crypto.createHash('sha256').update(configured.trim(), 'utf8').digest();
   }
 
-  if (!ephemeralKey) {
-    ephemeralKey = crypto.randomBytes(32);
+  if (cachedVaultKey) {
+    return cachedVaultKey;
   }
-  return ephemeralKey;
+
+  try {
+    const dir = path.dirname(VAULT_KEY_PATH);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    if (fs.existsSync(VAULT_KEY_PATH)) {
+      const storedHex = fs.readFileSync(VAULT_KEY_PATH, 'utf8').trim();
+      if (/^[0-9a-f]{64}$/i.test(storedHex)) {
+        cachedVaultKey = Buffer.from(storedHex, 'hex');
+        return cachedVaultKey;
+      }
+    }
+    const generated = crypto.randomBytes(32);
+    fs.writeFileSync(VAULT_KEY_PATH, generated.toString('hex'), { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.chmodSync(VAULT_KEY_PATH, 0o600);
+    } catch {
+      // ignore chmod failures on restricted filesystems
+    }
+    cachedVaultKey = generated;
+    return cachedVaultKey;
+  } catch {
+    cachedVaultKey = crypto.randomBytes(32);
+    return cachedVaultKey;
+  }
 }
 
 export function encryptSecret(plaintext: string): string {
@@ -195,8 +223,11 @@ export function extractSsdMetadata(rawInput: string, explicitUid?: string | numb
     cleanSession = cleanSession.replace(/\\"/g, '"');
   }
 
-  if (explicitUid !== undefined && explicitUid !== null && String(explicitUid).trim() !== '') {
-    accountUid = String(explicitUid).trim();
+  if (explicitUid !== undefined && explicitUid !== null) {
+    const trimmedExplicit = String(explicitUid).trim();
+    if (/^\d+$/.test(trimmedExplicit) && Number(trimmedExplicit) > 0) {
+      accountUid = trimmedExplicit;
+    }
   }
 
   return {

@@ -105,7 +105,7 @@ export interface SbaaDetectionLogRecord {
   systemDecision: SbaaDecision;
   reasonAr: string;
   reasonEn: string;
-  tradeStatus: 'NOT_TRIGGERED' | 'DEMO_SUBMITTED' | 'DEMO_OPEN' | 'DEMO_WON' | 'DEMO_LOST' | 'DEMO_DRAW' | 'REJECTED';
+  tradeStatus: 'NOT_TRIGGERED' | 'NO_SSD_LINKED' | 'DEMO_SUBMITTED' | 'DEMO_OPEN' | 'DEMO_WON' | 'DEMO_LOST' | 'DEMO_DRAW' | 'DEMO_FAILED' | 'REJECTED';
   rejectionReason?: string;
   demoTradeId?: string;
   entryPrice?: number;
@@ -116,7 +116,7 @@ export interface SbaaDetectionLogRecord {
 
 export interface SbaaMtfState {
   timeframe: number;
-  trend: 'BULLISH' | 'BEARISH' | 'RANGING';
+  trend: 'BULLISH' | 'BEARISH' | 'RANGING' | 'INSUFFICIENT';
   ema20: number | null;
   ema50: number | null;
   ema200: number | null;
@@ -139,6 +139,19 @@ export interface SbaaConfig {
   allowRangingMarketTrades: boolean; // Default false (avoid middle of range)
   minWickRatio: number;       // Default 0.5
   atrMultiplierFilter: number;// Default 2.5
+}
+
+export interface SbaaQuantSummary {
+  status: 'SELECTED' | 'NO RELIABLE STRATEGY' | 'INSUFFICIENT DATA';
+  selectedStrategyId: string | null;
+  selectedStrategyName: string | null;
+  quantScore: number | null;
+  regime: string;
+  regimeAr: string;
+  reasonAr: string;
+  evaluatedCount: number;
+  eligibleCount: number;
+  inputHash: string;
 }
 
 export interface SbaaEngineStatus {
@@ -167,4 +180,5 @@ export interface SbaaEngineStatus {
   circuitBreakerReason?: string;
   lastAnalysisTimestamp: number;
   mtfMatrix: Record<string, SbaaMtfState>;
+  quantSelection?: SbaaQuantSummary | null;
 }

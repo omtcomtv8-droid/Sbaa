@@ -16,7 +16,7 @@ from base_strategy import BaseStrategy, Candle, DecisionType, StrategyDecision
 
 def calc_atr(candles: List[Candle], period: int = 14) -> float:
     if len(candles) <= period:
-        return 0.0005
+        return 0.0
     trs = []
     for i in range(1, len(candles)):
         h = candles[i].high
@@ -24,7 +24,7 @@ def calc_atr(candles: List[Candle], period: int = 14) -> float:
         prev_c = candles[i - 1].close
         tr = max(h - l, abs(h - prev_c), abs(l - prev_c))
         trs.append(tr)
-    return sum(trs[-period:]) / period
+    return sum(trs[-period:]) / period if len(trs) >= period else 0.0
 
 
 class BreakoutStrategy(BaseStrategy):
@@ -86,6 +86,17 @@ class BreakoutStrategy(BaseStrategy):
             "atr": round(atr, 5),
             "current_close": curr.close
         }
+
+        if atr <= 0 or range_size < atr * 0.5:
+            return StrategyDecision(
+                decision=DecisionType.WAIT,
+                confidence=0.0,
+                reason="التقلب السعري أو اتساع النطاق غير كافٍ لتأكيد الاختراق",
+                indicators=indicators,
+                rejection_reasons=["نطاق التجميع ضيق للغاية أو ATR غير صالح"],
+                strategy_name=self.name,
+                strategy_version=self.version
+            )
 
         rejections = []
 

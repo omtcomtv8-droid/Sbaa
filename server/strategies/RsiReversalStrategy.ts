@@ -80,28 +80,43 @@ export class RsiReversalStrategy {
       };
     }
 
-    const isOversold = rsi <= config.oversold;
-    const isExitingOversold = prevRsi <= config.oversold && rsi > prevRsi;
-    const isOverbought = rsi >= config.overbought;
-    const isExitingOverbought = prevRsi >= config.overbought && rsi < prevRsi;
+    const curr = candles[candles.length - 1];
+    const prev = candles[candles.length - 2];
+    const barRange = Math.max(1e-8, curr.high - curr.low);
+    const bodyRatio = Math.abs(curr.close - curr.open) / barRange;
+    const prevMid = (prev.open + prev.close) / 2;
+
+    const isDeepOversold = prevRsi <= config.oversold - 3 || (prevRsi <= config.oversold && curr.close > Math.max(prev.open, prev.close));
+    const isDeepOverbought = prevRsi >= config.overbought + 3 || (prevRsi >= config.overbought && curr.close < Math.min(prev.open, prev.close));
+
+    const isBullReversalCandle =
+      curr.close > curr.open &&
+      curr.close > prev.close &&
+      curr.close >= prevMid &&
+      bodyRatio >= 0.48;
+    const isBearReversalCandle =
+      curr.close < curr.open &&
+      curr.close < prev.close &&
+      curr.close <= prevMid &&
+      bodyRatio >= 0.48;
+
+    const isExitingOversold = isDeepOversold && (rsi - prevRsi) >= 2.0 && isBullReversalCandle;
+    const isExitingOverbought = isDeepOverbought && (prevRsi - rsi) >= 2.0 && isBearReversalCandle;
 
     const bullishConditions = [
-      { name: `RSI Was Oversold <= ${config.oversold}`, satisfied: prevRsi <= config.oversold, weight: 40, isMandatory: true },
-      { name: `RSI Hooking Up out of Oversold`, satisfied: isExitingOversold, weight: 60, isMandatory: true },
+      { name: `RSI Extreme Oversold <= ${config.oversold}`, satisfied: isDeepOversold, weight: 35, isMandatory: true },
+      { name: `RSI Hooking Up >= 2.0 pts (${prevRsi.toFixed(1)} -> ${rsi.toFixed(1)})`, satisfied: isDeepOversold && (rsi - prevRsi) >= 2.0, weight: 35, isMandatory: true },
+      { name: `Bullish Reclaim Candle Confirmation`, satisfied: isBullReversalCandle, weight: 30, isMandatory: true },
     ];
 
     const bearishConditions = [
-      { name: `RSI Was Overbought >= ${config.overbought}`, satisfied: prevRsi >= config.overbought, weight: 40, isMandatory: true },
-      { name: `RSI Hooking Down out of Overbought`, satisfied: isExitingOverbought, weight: 60, isMandatory: true },
+      { name: `RSI Extreme Overbought >= ${config.overbought}`, satisfied: isDeepOverbought, weight: 35, isMandatory: true },
+      { name: `RSI Hooking Down >= 2.0 pts (${prevRsi.toFixed(1)} -> ${rsi.toFixed(1)})`, satisfied: isDeepOverbought && (prevRsi - rsi) >= 2.0, weight: 35, isMandatory: true },
+      { name: `Bearish Rejection Candle Confirmation`, satisfied: isBearReversalCandle, weight: 30, isMandatory: true },
     ];
 
-    let bullishScore = 0;
-    if (prevRsi <= config.oversold) bullishScore += 40;
-    if (isExitingOversold) bullishScore += 60;
-
-    let bearishScore = 0;
-    if (prevRsi >= config.overbought) bearishScore += 40;
-    if (isExitingOverbought) bearishScore += 60;
+    const bullishScore = bullishConditions.reduce((acc, c) => acc + (c.satisfied ? c.weight : 0), 0);
+    const bearishScore = bearishConditions.reduce((acc, c) => acc + (c.satisfied ? c.weight : 0), 0);
 
     if (isExitingOversold) {
       return {
@@ -111,7 +126,7 @@ export class RsiReversalStrategy {
         score: (bullishScore / 100) * config.weight * 2,
         weight: config.weight,
         reasons: [
-          `RSI Mean Reversion Buy: RSI (${rsi.toFixed(1)}) hooked upward from oversold zone (threshold ${config.oversold})`,
+          `RSI Mean Reversion Buy: RSI (${rsi.toFixed(1)}) hooked upward +${(rsi - prevRsi).toFixed(1)} pts with bullish candle`,
         ],
         candleTimestamp,
         dataValid: true,

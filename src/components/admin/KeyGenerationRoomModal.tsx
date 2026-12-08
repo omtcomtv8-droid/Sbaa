@@ -25,7 +25,7 @@ import {
   Cloud,
 } from 'lucide-react';
 import { onAuthStateChanged } from 'firebase/auth';
-import { auth, getCurrentIdToken, signInWithGoogle } from '../../lib/firebase';
+import { auth, getCurrentIdToken, signInWithGoogle, switchGoogleAccount } from '../../lib/firebase';
 import { useLanguage } from '../../i18n/LanguageContext';
 import { telegramService, TelegramStatus } from '../../services/TelegramService';
 
@@ -98,7 +98,15 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
   const [cloudUserEmail, setCloudUserEmail] = useState<string | null>(() => auth.currentUser?.email || null);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
   const [cloudConnected, setCloudConnected] = useState<boolean>(false);
+  const [cloudPermissionDenied, setCloudPermissionDenied] = useState<boolean>(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
   const cloudSyncDoneRef = useRef<boolean>(false);
+
+  // Live DB Code Inspector State
+  const [inspectQuery, setInspectQuery] = useState('');
+  const [isInspecting, setIsInspecting] = useState(false);
+  const [inspectResult, setInspectResult] = useState<any | null>(null);
+  const [inspectError, setInspectError] = useState<string | null>(null);
 
   const lockGate = useCallback(() => {
     setIsUnlocked(false);
@@ -115,6 +123,7 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
   useEffect(() => {
     if (!isOpen) {
       wasOpenRef.current = false;
+      cloudSyncDoneRef.current = false;
       setIsUnlocked(false);
       setToken(null);
       setRoomPassword('');
@@ -142,12 +151,14 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
     }
 
     let cancelled = false;
-    fetch('/api/admin/verify', {
+    void safeFetchJson<any>('/api/admin/verify', {
       headers: { 'x-admin-token': initialAdminToken },
+      retryOnRateLimit: true,
+      maxRetries: 2,
     })
       .then((res) => {
         if (cancelled) return;
-        if (res.ok) {
+        if (res.ok && res.data?.valid) {
           setToken(initialAdminToken);
           setIsUnlocked(true);
         } else {
@@ -166,9 +177,19 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
   // Track Firebase Google session for cross-instance Firestore sync
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (fbUser) => {
-      setCloudUserEmail(fbUser?.email || null);
+      const nextEmail = fbUser?.email || null;
+      setCloudUserEmail((prev) => {
+        if (prev !== nextEmail) {
+          cloudSyncDoneRef.current = false;
+          setCloudPermissionDenied(false);
+          setCloudError(null);
+        }
+        return nextEmail;
+      });
       if (!fbUser) {
         setCloudConnected(false);
+        setCloudPermissionDenied(false);
+        setCloudError(null);
         cloudSyncDoneRef.current = false;
       }
     });
@@ -176,13 +197,13 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
   }, []);
 
   const buildAdminHeaders = useCallback(
-    async (withJsonContentType = false): Promise<Record<string, string>> => {
+    async (withJsonContentType = false, forceRefreshFbToken = false): Promise<{ headers: Record<string, string>; fbToken: string | null }> => {
       const headers: Record<string, string> = {};
       if (withJsonContentType) headers['Content-Type'] = 'application/json';
       if (token) headers['x-admin-token'] = token;
-      const fbToken = await getCurrentIdToken(false);
+      const fbToken = await getCurrentIdToken(forceRefreshFbToken);
       if (fbToken) headers['x-firebase-id-token'] = fbToken;
-      return headers;
+      return { headers, fbToken };
     },
     [token]
   );
@@ -197,22 +218,33 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
   }, []);
 
   // Fetch codes list
-  const loadCodes = useCallback(async () => {
+  const loadCodes = useCallback(async (forceRefreshToken = false) => {
     if (!token) return;
     setIsLoadingCodes(true);
     try {
-      const headers = await buildAdminHeaders(false);
-      const result = await safeFetchJson<any>(
+      const { headers } = await buildAdminHeaders(false, forceRefreshToken);
+      let result = await safeFetchJson<any>(
         `/api/admin/codes?search=${encodeURIComponent(searchQuery)}&status=${statusFilter}`,
         { headers, retryOnRateLimit: true, maxRetries: 2 }
       );
-      if (result.status === 401) {
+      if ((result.status === 401 || result.status === 403) && !forceRefreshToken && auth.currentUser) {
+        const refreshed = await buildAdminHeaders(false, true);
+        if (refreshed.fbToken) {
+          result = await safeFetchJson<any>(
+            `/api/admin/codes?search=${encodeURIComponent(searchQuery)}&status=${statusFilter}`,
+            { headers: refreshed.headers, retryOnRateLimit: true, maxRetries: 2 }
+          );
+        }
+      }
+      if (result.status === 401 && result.data?.errorCode !== 'AUTH_ERROR') {
         lockGate();
         return;
       }
       if (result.ok && result.data?.success) {
         setCodes(result.data.codes || []);
         setCloudConnected(Boolean(result.data.cloudConnected));
+        setCloudPermissionDenied(Boolean(result.data.cloudPermissionDenied));
+        setCloudError(result.data.cloudError || null);
       }
     } catch {
       // ignore
@@ -224,24 +256,47 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
   const syncCloudBidirectional = useCallback(
     async (silent = false) => {
       if (!token) return;
-      const fbToken = await getCurrentIdToken(false);
-      if (!fbToken) return;
+      let fbToken = await getCurrentIdToken(false);
+      if (!fbToken && auth.currentUser) {
+        fbToken = await getCurrentIdToken(true);
+      }
+      if (!fbToken) {
+        setCloudConnected(false);
+        return;
+      }
       setIsSyncingCloud(true);
       try {
-        const result = await safeFetchJson<any>('/api/admin/codes/sync-cloud', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-admin-token': token,
-            'x-firebase-id-token': fbToken,
-          },
-          retryOnRateLimit: true,
-          maxRetries: 2,
-        });
+        const sendSync = async (idTok: string) =>
+          safeFetchJson<any>('/api/admin/codes/sync-cloud', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-admin-token': token,
+              'x-firebase-id-token': idTok,
+            },
+            body: JSON.stringify({
+              firebaseIdToken: idTok,
+              adminToken: token,
+            }),
+            retryOnRateLimit: true,
+            maxRetries: 2,
+          });
+
+        let result = await sendSync(fbToken);
+        if ((result.status === 401 || result.status === 403) && auth.currentUser) {
+          const freshFbToken = await getCurrentIdToken(true);
+          if (freshFbToken) {
+            result = await sendSync(freshFbToken);
+          }
+        }
+
         const data = result.data;
         if (result.ok && data?.success) {
           setCloudConnected(true);
+          setCloudPermissionDenied(false);
+          setCloudError(null);
           if (!silent) {
+            setRoomErrorMessage(null);
             setRoomSuccessMessage(
               isRTL
                 ? `تمت المزامنة السحابية بنجاح (تم رفع ${data.pushedCodes} وتحديث ${data.pulledCodes} كود عبر Firestore).`
@@ -249,17 +304,23 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
             );
           }
           await loadCodes();
-        } else if (!silent) {
-          setCloudConnected(false);
-          setRoomErrorMessage(
+        } else {
+          const permDenied = Boolean(data?.cloudPermissionDenied || data?.permissionDenied || result.status === 403);
+          const errText =
             data?.error ||
-              result.errorMessage ||
-              (isRTL
-                ? 'الحساب المرتبط حالياً ليس حساب المالك المعتمد للمزامنة السحابية.'
-                : 'Current Google account is not authorized for admin cloud sync.')
-          );
+            result.errorMessage ||
+            (isRTL
+              ? 'الحساب المرتبط حالياً ليس حساب المالك المعتمد للمزامنة السحابية.'
+              : 'Current Google account is not authorized for admin cloud sync.');
+          setCloudConnected(false);
+          setCloudPermissionDenied(permDenied);
+          setCloudError(errText);
+          if (!silent) {
+            setRoomErrorMessage(errText);
+          }
         }
       } catch {
+        setCloudConnected(false);
         if (!silent) {
           setRoomErrorMessage(isRTL ? 'تعذر الاتصال بالسحابة للمزامنة.' : 'Cloud sync failed.');
         }
@@ -291,13 +352,36 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
     }
   };
 
+  const handleSwitchGoogleAccount = async () => {
+    setRoomErrorMessage(null);
+    setRoomSuccessMessage(null);
+    setIsSyncingCloud(true);
+    try {
+      const res = await switchGoogleAccount();
+      if (res.error || !res.user) {
+        setRoomErrorMessage(
+          res.error ||
+            (isRTL ? 'لم يتم تبديل حساب Google.' : 'Google account switch was not completed.')
+        );
+        return;
+      }
+      setCloudUserEmail(res.user.email || null);
+      setCloudPermissionDenied(false);
+      setCloudError(null);
+      await syncCloudBidirectional(false);
+    } finally {
+      setIsSyncingCloud(false);
+    }
+  };
+
   useEffect(() => {
     if (isOpen && isUnlocked && token) {
-      loadCodes();
-      loadTelegramStatus();
+      void loadTelegramStatus();
       if (auth.currentUser && !cloudSyncDoneRef.current) {
         cloudSyncDoneRef.current = true;
         void syncCloudBidirectional(true);
+      } else {
+        void loadCodes();
       }
     }
   }, [isOpen, isUnlocked, token, loadCodes, loadTelegramStatus, syncCloudBidirectional]);
@@ -375,48 +459,126 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
     }
 
     try {
-      const headers = await buildAdminHeaders(true);
+      let fbToken = await getCurrentIdToken(false);
+      if (!fbToken) {
+        const signRes = await signInWithGoogle();
+        if (signRes.error || !signRes.user) {
+          setIsGenerating(false);
+          setRoomErrorMessage(
+            signRes.error ||
+              (isRTL
+                ? 'يلزم تسجيل الدخول بحساب المالك عبر Google لضمان حفظ الكود في قاعدة البيانات المشتركة.'
+                : 'Owner Google Sign-In is required to persist activation codes to the shared database.')
+          );
+          return;
+        }
+        setCloudUserEmail(signRes.user.email || null);
+        fbToken = await getCurrentIdToken(true);
+      }
 
-      const result = await safeFetchJson<any>('/api/admin/codes/generate', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          count,
-          durationHours,
-          exactExpiration: exactDateIso,
-          maxDevices,
-          boundUserEmail: boundEmail ? boundEmail.trim().toLowerCase() : undefined,
-        }),
-        retryOnRateLimit: true,
-        maxRetries: 2,
-      });
+      if (!fbToken) {
+        setIsGenerating(false);
+        setRoomErrorMessage(
+          isRTL
+            ? 'تعذر الحصول على رمز مصادقة Google لحفظ الكود في قاعدة البيانات.'
+            : 'Unable to acquire Google auth token for database persistence.'
+        );
+        return;
+      }
 
-      if (result.status === 401) {
+      const sendGenerate = async (idTok: string) => {
+        const { headers } = await buildAdminHeaders(true);
+        headers['x-firebase-id-token'] = idTok;
+        return safeFetchJson<any>('/api/admin/codes/generate', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            count,
+            durationHours,
+            exactExpiration: exactDateIso,
+            maxDevices,
+            boundUserEmail: boundEmail ? boundEmail.trim().toLowerCase() : undefined,
+            firebaseIdToken: idTok,
+            adminToken: token,
+          }),
+          retryOnRateLimit: true,
+          maxRetries: 2,
+        });
+      };
+
+      let result = await sendGenerate(fbToken);
+      if ((result.status === 401 || result.status === 403) && auth.currentUser) {
+        const refreshedToken = await getCurrentIdToken(true);
+        if (refreshedToken) {
+          result = await sendGenerate(refreshedToken);
+        }
+      }
+
+      if (result.status === 401 && result.data?.errorCode !== 'AUTH_ERROR') {
         lockGate();
         return;
       }
       const data = result.data;
       setIsGenerating(false);
 
-      if (result.ok && data?.success && data?.codes) {
+      if (result.ok && data?.success && data?.cloudSynced === true && Array.isArray(data?.codes)) {
         setNewlyGenerated(data.codes);
-        setCloudConnected(Boolean(data.cloudSynced));
+        setCloudConnected(true);
+        setCloudPermissionDenied(false);
+        setCloudError(null);
         setRoomSuccessMessage(
-          data.cloudSynced
-            ? isRTL
-              ? `تم توليد ${data.codes.length} مفتاح ترخيص ومزامنتها سحابياً بنجاح (تعمل الآن على كل الروابط والأجهزة + بوت التلجرام)!`
-              : `Successfully generated ${data.codes.length} license key(s) synced to cloud & Telegram Bot API!`
-            : isRTL
-            ? `تم توليد ${data.codes.length} مفتاح محلياً. اضغط (ربط المزامنة السحابية بحساب Google) أعلاه لتعمل على الرابط المشترك وكل الأجهزة فوراً!`
-            : `Generated ${data.codes.length} key(s) locally. Connect Google Cloud Sync above so external links can redeem them.`
+          isRTL
+            ? `تم توليد ${data.codes.length} مفتاح ترخيص وحفظها وتأكيدها في قاعدة البيانات المشتركة بنجاح!`
+            : `Successfully generated & verified ${data.codes.length} license key(s) in shared cloud database!`
         );
-        loadCodes();
+        void loadCodes();
       } else {
-        setRoomErrorMessage(data?.error || result.errorMessage || (isRTL ? 'فشل توليد المفاتيح' : 'Failed to generate codes'));
+        const permDenied = Boolean(data?.cloudPermissionDenied || result.status === 403);
+        const errMsg =
+          data?.error ||
+          result.errorMessage ||
+          (isRTL
+            ? 'فشل حفظ الكود في قاعدة البيانات السحابية. لم يتم إصدار أي كود.'
+            : 'Failed to persist activation code to shared database.');
+        setNewlyGenerated([]);
+        setCloudConnected(false);
+        setCloudPermissionDenied(permDenied);
+        setCloudError(errMsg);
+        setRoomErrorMessage(errMsg);
       }
     } catch (err: any) {
       setIsGenerating(false);
+      setNewlyGenerated([]);
       setRoomErrorMessage(err?.message || (isRTL ? 'خطأ أثناء الاتصال بمولد المفاتيح' : 'Error communicating with key generator service'));
+    }
+  };
+
+  const handleInspectCode = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const q = inspectQuery.trim();
+    if (!q || !token) return;
+    setIsInspecting(true);
+    setInspectError(null);
+    setInspectResult(null);
+    try {
+      const { headers } = await buildAdminHeaders(false);
+      const result = await safeFetchJson<any>(
+        `/api/admin/codes/inspect?code=${encodeURIComponent(q)}`,
+        { headers, retryOnRateLimit: true, maxRetries: 2 }
+      );
+      if (result.status === 401 && result.data?.errorCode !== 'AUTH_ERROR') {
+        lockGate();
+        return;
+      }
+      if (result.ok && result.data?.success) {
+        setInspectResult(result.data);
+      } else {
+        setInspectError(result.data?.error || result.errorMessage || (isRTL ? 'تعذر فحص الكود.' : 'Failed to inspect code.'));
+      }
+    } catch (err: any) {
+      setInspectError(err?.message || (isRTL ? 'خطأ أثناء فحص قاعدة البيانات.' : 'Inspection network error.'));
+    } finally {
+      setIsInspecting(false);
     }
   };
 
@@ -450,36 +612,46 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
   // Toggle code status
   const handleToggleCode = async (codeItem: any) => {
     const nextEnabled = codeItem.status !== 'ACTIVE' && codeItem.status !== 'UNUSED';
-    const headers = await buildAdminHeaders(true);
+    const { headers, fbToken } = await buildAdminHeaders(true);
 
-    const res = await fetch(`/api/admin/codes/${codeItem.id}/toggle`, {
+    const res = await safeFetchJson<any>(`/api/admin/codes/${codeItem.id}/toggle`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ enabled: nextEnabled }),
+      body: JSON.stringify({
+        enabled: nextEnabled,
+        ...(fbToken ? { firebaseIdToken: fbToken } : {}),
+        ...(token ? { adminToken: token } : {}),
+      }),
+      retryOnRateLimit: true,
+      maxRetries: 2,
     });
-    if (res.status === 401) {
+    if (res.status === 401 && res.data?.errorCode !== 'AUTH_ERROR') {
       lockGate();
       return;
     }
-    if (res.ok) {
+    if (res.ok && res.data?.success) {
       setRoomSuccessMessage(nextEnabled ? (isRTL ? 'تم تفعيل الكود بنجاح' : 'Key enabled') : (isRTL ? 'تم تعطيل الكود' : 'Key disabled'));
       loadCodes();
     } else {
-      setRoomErrorMessage(isRTL ? 'تعذر تحديث حالة الكود' : 'Failed to update key');
+      setRoomErrorMessage(res.data?.error || res.errorMessage || (isRTL ? 'تعذر تحديث حالة الكود' : 'Failed to update key'));
     }
   };
 
   // Unbind code from current Google user
   const handleUnbindCode = async (codeId: string) => {
-    const headers = await buildAdminHeaders(true);
+    const { headers, fbToken } = await buildAdminHeaders(true);
 
     const result = await safeFetchJson<any>(`/api/admin/codes/${codeId}/unbind`, {
       method: 'POST',
       headers,
+      body: JSON.stringify({
+        ...(fbToken ? { firebaseIdToken: fbToken } : {}),
+        ...(token ? { adminToken: token } : {}),
+      }),
       retryOnRateLimit: true,
       maxRetries: 2,
     });
-    if (result.status === 401) {
+    if (result.status === 401 && result.data?.errorCode !== 'AUTH_ERROR') {
       lockGate();
       return;
     }
@@ -495,7 +667,7 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
   // Delete code permanently
   const handleDeleteCode = async (codeId: string) => {
     setConfirmingDeleteId(null);
-    const headers = await buildAdminHeaders(false);
+    const { headers } = await buildAdminHeaders(false);
 
     const result = await safeFetchJson<any>(`/api/admin/codes/${codeId}`, {
       method: 'DELETE',
@@ -503,7 +675,7 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
       retryOnRateLimit: true,
       maxRetries: 2,
     });
-    if (result.status === 401) {
+    if (result.status === 401 && result.data?.errorCode !== 'AUTH_ERROR') {
       lockGate();
       return;
     }
@@ -519,22 +691,28 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
   // Revoke code
   const handleRevoke = async (codeId: string) => {
     setConfirmingRevokeId(null);
-    const headers = await buildAdminHeaders(true);
+    const { headers, fbToken } = await buildAdminHeaders(true);
 
-    const res = await fetch(`/api/admin/codes/${codeId}/revoke`, {
+    const res = await safeFetchJson<any>(`/api/admin/codes/${codeId}/revoke`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ reason: 'Revoked from Key Room' }),
+      body: JSON.stringify({
+        reason: 'Revoked from Key Room',
+        ...(fbToken ? { firebaseIdToken: fbToken } : {}),
+        ...(token ? { adminToken: token } : {}),
+      }),
+      retryOnRateLimit: true,
+      maxRetries: 2,
     });
-    if (res.status === 401) {
+    if (res.status === 401 && res.data?.errorCode !== 'AUTH_ERROR') {
       lockGate();
       return;
     }
-    if (res.ok) {
+    if (res.ok && res.data?.success) {
       setRoomSuccessMessage(isRTL ? 'تم إلغاء المفتاح بنجاح' : 'Activation key revoked');
       loadCodes();
     } else {
-      setRoomErrorMessage(isRTL ? 'تعذر إلغاء المفتاح' : 'Failed to revoke key');
+      setRoomErrorMessage(res.data?.error || res.errorMessage || (isRTL ? 'تعذر إلغاء المفتاح' : 'Failed to revoke key'));
     }
   };
 
@@ -697,47 +875,86 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
               className={`px-4 sm:px-6 py-2.5 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-xs ${
                 cloudConnected
                   ? 'bg-emerald-500/10 text-emerald-300'
+                  : cloudPermissionDenied
+                  ? 'bg-rose-500/10 text-rose-200'
                   : 'bg-amber-500/10 text-amber-200'
               }`}
             >
-              <div className="flex items-center gap-2">
-                <Cloud className={`w-4 h-4 shrink-0 ${cloudConnected ? 'text-emerald-400' : 'text-amber-400'}`} />
+              <div className="flex items-center gap-2 min-w-0">
+                <Cloud
+                  className={`w-4 h-4 shrink-0 ${
+                    cloudConnected
+                      ? 'text-emerald-400'
+                      : cloudPermissionDenied
+                      ? 'text-rose-400'
+                      : 'text-amber-400'
+                  }`}
+                />
                 <span>
                   {cloudConnected
                     ? isRTL
                       ? `المزامنة السحابية متصلة (${cloudUserEmail || 'Google'}) — كل الأكواد تعمل على رابط المشاركة وجميع الأجهزة.`
                       : `Cloud Sync Active (${cloudUserEmail || 'Google'}) — keys work across all links & devices.`
+                    : cloudPermissionDenied
+                    ? isRTL
+                      ? `الحساب الحالي (${cloudUserEmail || 'Google'}) غير مخوّل لإدارة السحابة. بدّل إلى حساب المالك المعتمد للمزامنة.`
+                      : `Signed-in account (${cloudUserEmail || 'Google'}) lacks admin cloud permissions. Switch to an authorized owner account.`
                     : isRTL
                     ? 'لضمان عمل الأكواد على الرابط المشترك وكل الأجهزة، اربط المزامنة السحابية بحساب Google المعتمد.'
                     : 'Connect authorized Google Cloud Sync so generated keys work across shared links & devices.'}
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={cloudUserEmail ? () => void syncCloudBidirectional(false) : handleConnectGoogleCloudSync}
-                disabled={isSyncingCloud}
-                className="px-3 py-1 rounded-lg bg-black/40 hover:bg-black/60 border border-current/25 font-bold text-[11px] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingCloud ? 'animate-spin' : ''}`} />
-                <span>
-                  {cloudUserEmail
-                    ? isRTL
-                      ? 'مزامنة السحابة الآن'
-                      : 'Sync Cloud Now'
-                    : isRTL
-                    ? 'ربط المزامنة السحابية (Google)'
-                    : 'Connect Cloud Sync (Google)'}
-                </span>
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {cloudUserEmail && (
+                  <button
+                    type="button"
+                    onClick={handleSwitchGoogleAccount}
+                    disabled={isSyncingCloud}
+                    className="px-3 py-1 rounded-lg bg-black/40 hover:bg-black/60 border border-current/25 font-bold text-[11px] flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <span>{isRTL ? 'تبديل حساب Google' : 'Switch Google'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={cloudUserEmail ? () => void syncCloudBidirectional(false) : handleConnectGoogleCloudSync}
+                  disabled={isSyncingCloud}
+                  className="px-3 py-1 rounded-lg bg-black/40 hover:bg-black/60 border border-current/25 font-bold text-[11px] flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncingCloud ? 'animate-spin' : ''}`} />
+                  <span>
+                    {cloudUserEmail
+                      ? isRTL
+                        ? 'مزامنة السحابة الآن'
+                        : 'Sync Cloud Now'
+                      : isRTL
+                      ? 'ربط المزامنة السحابية (Google)'
+                      : 'Connect Cloud Sync (Google)'}
+                  </span>
+                </button>
+              </div>
             </div>
 
             {/* Error Notification Banner */}
-            {roomErrorMessage && (
-              <div className="mx-4 sm:mx-6 mt-3 p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-300 text-xs font-bold flex items-center justify-between gap-2">
-                <span>{roomErrorMessage}</span>
-                <button onClick={() => setRoomErrorMessage(null)} className="text-rose-400 hover:text-rose-200 cursor-pointer">
-                  <X className="w-4 h-4" />
-                </button>
+            {(roomErrorMessage || (cloudPermissionDenied && !cloudConnected && cloudError)) && (
+              <div className="mx-4 sm:mx-6 mt-3 p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-300 text-xs font-bold flex flex-wrap items-center justify-between gap-2">
+                <span className="flex-1 min-w-[200px]">{roomErrorMessage || cloudError}</span>
+                <div className="flex items-center gap-2">
+                  {cloudPermissionDenied && (
+                    <button
+                      type="button"
+                      onClick={handleSwitchGoogleAccount}
+                      className="px-2.5 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/35 text-rose-100 border border-rose-400/40 text-[11px] font-bold cursor-pointer whitespace-nowrap"
+                    >
+                      {isRTL ? 'تبديل لحساب المالك' : 'Switch Owner Account'}
+                    </button>
+                  )}
+                  {roomErrorMessage && (
+                    <button onClick={() => setRoomErrorMessage(null)} className="text-rose-400 hover:text-rose-200 cursor-pointer">
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -990,6 +1207,115 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
               {/* ================= TAB 2: KEYS DATABASE ================= */}
               {activeTab === 'keys' && (
                 <div className="space-y-4">
+                  {/* Live Database Code Inspector */}
+                  <div className="p-4 rounded-xl bg-slate-950/90 border border-amber-500/30 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-black text-amber-300 flex items-center gap-1.5">
+                          <Search className="w-3.5 h-3.5" />
+                          <span>{isRTL ? 'فحص كود التفعيل مباشرة من قاعدة البيانات' : 'Live Database Code Inspector'}</span>
+                        </h4>
+                        <p className="text-[11px] text-slate-400">
+                          {isRTL
+                            ? 'أدخل الكود بأي تنسيق للتحقق من وجوده وحالته الفعلية ومزامنته السحابية قبل تسليمه للمستخدم.'
+                            : 'Inspect exact Firestore record, persistence state, duration, and masked binding.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <form onSubmit={handleInspectCode} className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={inspectQuery}
+                        onChange={(e) => setInspectQuery(e.target.value)}
+                        placeholder="SABAA-XXXX-XXXX-XXXX"
+                        dir="ltr"
+                        className="flex-1 py-2 px-3 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-amber-200 focus:outline-none focus:border-amber-400"
+                      />
+                      <button
+                        type="submit"
+                        disabled={isInspecting || !inspectQuery.trim()}
+                        className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5 whitespace-nowrap"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isInspecting ? 'animate-spin' : ''}`} />
+                        <span>{isRTL ? 'فحص في قاعدة البيانات' : 'Inspect DB'}</span>
+                      </button>
+                    </form>
+
+                    {inspectError && (
+                      <div className="p-2.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-300 text-xs">
+                        {inspectError}
+                      </div>
+                    )}
+
+                    {inspectResult && (
+                      <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-700/80 text-xs space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono font-bold text-amber-300">
+                            {inspectResult.normalizedCode || inspectResult.query}
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                inspectResult.status === 'EXISTS_UNUSED'
+                                  ? 'bg-blue-500/20 text-blue-300'
+                                  : inspectResult.status === 'EXISTS_ACTIVE'
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-rose-500/20 text-rose-300'
+                              }`}
+                            >
+                              {inspectResult.statusLabelAr}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                inspectResult.persistedInCloud
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-amber-500/20 text-amber-300'
+                              }`}
+                            >
+                              {inspectResult.persistedInCloud
+                                ? (isRTL ? 'محفوظ في السحابة ✓' : 'Cloud Verified ✓')
+                                : (isRTL ? 'غير مؤكد سحابياً ⚠' : 'Not Cloud Verified ⚠')}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] font-mono text-slate-300 pt-1 border-t border-slate-800">
+                          <div>
+                            <span className="text-slate-500">{isRTL ? 'المدة:' : 'Duration:'}</span>{' '}
+                            <span>{inspectResult.durationLabel || '-'}</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">{isRTL ? 'الإنشاء:' : 'Created:'}</span>{' '}
+                            <span>{inspectResult.createdAt ? new Date(inspectResult.createdAt).toLocaleString() : '-'}</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">{isRTL ? 'التفعيل:' : 'Activated:'}</span>{' '}
+                            <span>{inspectResult.activatedAt ? new Date(inspectResult.activatedAt).toLocaleString() : '-'}</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">{isRTL ? 'الانتهاء:' : 'Expires:'}</span>{' '}
+                            <span>{inspectResult.expiresAt ? new Date(inspectResult.expiresAt).toLocaleString() : '-'}</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">{isRTL ? 'الحساب:' : 'Bound:'}</span>{' '}
+                            <span>{inspectResult.boundUserEmailMasked || inspectResult.boundUserIdMasked || (isRTL ? 'غير مرتبط' : 'Unbound')}</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">{isRTL ? 'القاعدة:' : 'DB:'}</span>{' '}
+                            <span>{inspectResult.projectId || '-'}</span>
+                          </div>
+                        </div>
+
+                        {(inspectResult.warning || inspectResult.cloudError) && (
+                          <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[11px]">
+                            {inspectResult.warning || inspectResult.cloudError}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
                   {/* Filters & Search */}
                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-slate-950/70 p-3 rounded-xl border border-slate-800">
                     <div className="relative flex-1">
@@ -1019,7 +1345,7 @@ export const KeyGenerationRoomModal: React.FC<KeyGenerationRoomModalProps> = ({
                       </select>
 
                       <button
-                        onClick={loadCodes}
+                        onClick={() => void loadCodes()}
                         className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg cursor-pointer"
                         title="Refresh"
                       >

@@ -1,6 +1,7 @@
 import { Candle, CandlestickConfig, StrategyResult } from '../types';
 import { CandlestickPatternEngine } from '../CandlestickPatternEngine';
 import { TrendAnalysisEngine } from '../TrendAnalysisEngine';
+import { calculateATR } from '../indicators';
 
 export class CandlestickPatternStrategy {
   public static evaluate(candles: Candle[], config: CandlestickConfig): StrategyResult {
@@ -42,6 +43,22 @@ export class CandlestickPatternStrategy {
         score: 0,
         weight: config.weight,
         reasons: ['No distinct high-probability candlestick pattern detected on last closed candle'],
+        candleTimestamp,
+        dataValid: true,
+      };
+    }
+
+    const curr = candles[candles.length - 1];
+    const currRange = curr.high - curr.low;
+    const atrData = candles.length >= 15 ? calculateATR(candles, 14) : null;
+    if (pattern.strength === 1 && atrData && currRange < atrData.currentATR * 0.65) {
+      return {
+        strategyId: 'candlestick_pattern',
+        strategyName: 'Candlestick Patterns',
+        signal: 'WAIT',
+        score: 0,
+        weight: config.weight,
+        reasons: [`Low-strength pattern (${pattern.name}) filtered out due to sub-ATR range noise`],
         candleTimestamp,
         dataValid: true,
       };
@@ -89,6 +106,11 @@ export class CandlestickPatternStrategy {
       }
     }
 
+    const strengthPct = pattern.strength === 3 ? 92 : pattern.strength === 2 ? 80 : 70;
+    const conditions = [
+      { id: 'candle_pattern', name: `${pattern.name} (Strength ${pattern.strength}/3)`, satisfied: true, weight: 100, isMandatory: true },
+    ];
+
     if (pattern.bias === 'BULLISH') {
       return {
         strategyId: 'candlestick_pattern',
@@ -102,6 +124,11 @@ export class CandlestickPatternStrategy {
         ],
         candleTimestamp,
         dataValid: true,
+        bullishScore: strengthPct,
+        bearishScore: 100 - strengthPct,
+        percentage: strengthPct,
+        direction: 'BULLISH',
+        conditions,
       };
     }
 
@@ -118,6 +145,11 @@ export class CandlestickPatternStrategy {
         ],
         candleTimestamp,
         dataValid: true,
+        bullishScore: 100 - strengthPct,
+        bearishScore: strengthPct,
+        percentage: strengthPct,
+        direction: 'BEARISH',
+        conditions,
       };
     }
 
